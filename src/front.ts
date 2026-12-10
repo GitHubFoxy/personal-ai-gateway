@@ -168,6 +168,7 @@ function apiError(res: http.ServerResponse, status: number, message: string): st
 async function proxy(req: http.IncomingMessage, res: http.ServerResponse, base: Row, reqBody: Buffer, log: boolean, fwd?: Forward) {
   const start = Date.now();
   let ttft = 0, finished = false;
+  let responseStatus = 0, responsesStream = false;
   const out: Buffer[] = [];
   let outSize = 0;
   const finish = (status: number, resHeaders: string, error = "") => {
@@ -183,6 +184,8 @@ async function proxy(req: http.IncomingMessage, res: http.ServerResponse, base: 
   headers["content-length"] = String(reqBody.length);
   delete headers["transfer-encoding"];
   const up = http.request({ host: upstream.hostname, port: upstream.port, method: req.method, path: fwd?.path ?? req.url, headers }, ures => {
+    responseStatus = ures.statusCode ?? 502;
+    responsesStream = (req.url ?? "").split("?")[0] === "/v1/responses" && String(ures.headers["content-type"] ?? "").toLowerCase().includes("text/event-stream");
     const h = { ...ures.headers };
     delete h.connection; delete h["keep-alive"];
     if (fwd?.filterList && ures.statusCode === 200 && String(h["content-type"] ?? "").includes("json")) {
@@ -213,8 +216,24 @@ async function proxy(req: http.IncomingMessage, res: http.ServerResponse, base: 
     if (!res.headersSent) send(res, 502, { error: "upstream unreachable: " + e.message }); else res.destroy();
     finish(502, "{}", e.message);
   });
-  res.on("close", () => { if (!finished) { up.destroy(); finish(499, "{}", "client closed"); } });
+  res.on("close", () => {
+    if (finished) return;
+    // Codex may close the HTTP stream as soon as it receives the completed SSE event.
+    const complete = responsesStream && responseStatus >= 200 && responseStatus < 300 && hasCompletedResponse(Buffer.concat(out).subarray(0, BODY_CAP));
+    up.destroy();
+    finish(complete ? responseStatus : 499, "{}", complete ? "" : "client closed");
+  });
   up.end(reqBody);
+}
+
+function hasCompletedResponse(body: Buffer): boolean {
+  const frames = body.toString("utf8").split(/\r?\n\r?\n/);
+  frames.pop(); // The final event has no terminating blank line.
+  return frames.some(frame => {
+    const data = frame.split(/\r?\n/).filter(line => line.startsWith("data:")).map(line => line.slice(5).trimStart()).join("\n");
+    if (!data) return false;
+    try { return JSON.parse(data)?.type === "response.completed"; } catch { return false; }
+  });
 }
 
 const server = http.createServer(async (req, res) => {

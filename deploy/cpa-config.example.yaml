@@ -44,15 +44,15 @@ api-keys:
       models:
         - {name: "gemini-3.5-flash", alias: "gemini-3.5-flash"}
   openai-compatibility:
-    - name: opencode-zen
-      base-url: "https://opencode.ai/zen/v1"
-      keys: [{api-key: "<key>"}]
+    - name: opencode-go
+      base-url: "https://opencode.ai/inference/go/openai/v1"
+      request-retry: 0
+      disable-cooling: true
+      headers:
+        x-opencode-session: "$x-opencode-session"  # Go requires the client session id; copy it upstream
+      keys: [{api-key: "<opencode-go.key>"}]
       models:
-        - {name: big-pickle, alias: opencode-free}
-        - {name: beam-free, alias: opencode-free}
-        - {name: mimo-v2.6-flash-free, alias: opencode-free}
-        - {name: deepseek-v4.1-flash-free, alias: opencode-free}
-        - {name: glm-5.3-flash-free, alias: opencode-free}
+        - {name: "kimi-k3.1-pro", alias: "kimi-k3.1-pro"}  # + all other Go chat models, see deploy/make-cpa-config.py
     - name: vercel-gemini   # Gemini native requests are translated to OpenAI chat by CLIProxyAPI
       prefix: gvc
       base-url: "https://ai-gateway.vercel.sh/v1"

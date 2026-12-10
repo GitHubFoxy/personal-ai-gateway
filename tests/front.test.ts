@@ -16,16 +16,27 @@ const HOST = "pag.test:9446";
 
 type Seen = { path: string; model?: string; auth: string; xApiKey?: string; goog?: string };
 const seen: Seen[] = [];
+const captured: any[] = [];
 const fake = http.createServer((req, res) => {
   let b = "";
   req.on("data", c => (b += c));
   req.on("end", () => {
+    if (req.url?.startsWith("/?query=INSERT")) {
+      captured.push(...b.trim().split("\n").filter(Boolean).map(line => JSON.parse(line)));
+      return res.end("ok");
+    }
     let model: string | undefined;
     try { model = JSON.parse(b).model; } catch { /* no body */ }
     seen.push({ path: req.url ?? "", model, auth: String(req.headers.authorization ?? ""), xApiKey: req.headers["x-api-key"] as string, goog: req.headers["x-goog-api-key"] as string });
     if (req.url === "/v1/models") {
       res.writeHead(200, { "content-type": "application/json" });
       return res.end(JSON.stringify({ data: [{ id: "c4r/claude-haiku-5-5" }, { id: "cvc/claude-haiku-5-5" }, { id: "gpt-6-sol", owned_by: "openai" }, { id: "gpt-6-luna", owned_by: "openai" }] }));
+    }
+    if (model === "gpt-6-complete" || model === "gpt-6-aborted" || model === "gpt-6-incomplete-event") {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      const type = model === "gpt-6-aborted" ? "response.output_text.delta" : "response.completed";
+      res.write(`data: ${JSON.stringify({ type, text: "response.completed" })}${model === "gpt-6-incomplete-event" ? "\n" : "\n\n"}`);
+      return void setTimeout(() => res.end(), 500);
     }
     const delay = model?.includes("slow") ? 400 : 0;
     res.writeHead(200, { "content-type": "text/event-stream" });
@@ -85,7 +96,7 @@ test.before(async () => {
     providers: { claude: { "4router": "c4r", vercel: "cvc" }, gemini: { "4router": "g4r", vercel: "gvc" } },
     settingsFile: join(dir, "settings.json"),
     admin: { hosts: [HOST], peers: ["127.0.0.1"] },
-    clickhouse: { url: "http://127.0.0.1:9", user: "x", passFile: join(dir, "ch.pass") },
+    clickhouse: { url: `http://127.0.0.1:${(fake.address() as AddressInfo).port}`, user: "x", passFile: join(dir, "ch.pass") },
     decisions: { alias: "decision", routes: [] },
   }));
   await startFront();
@@ -176,4 +187,20 @@ test("settings survive a restart", async () => {
   await msg(K.legacy, "claude-haiku-5-5");
   assert.equal(last().model, "cvc/claude-haiku-5-5");
   assert.equal((await call("POST", "/v1/responses", { authorization: `Bearer ${K.legacy}` }, { model: "gpt-6-luna" })).status, 403);
+});
+
+test("records a completed response when the client closes before upstream ends", async () => {
+  for (const model of ["gpt-6-complete", "gpt-6-aborted", "gpt-6-incomplete-event"]) {
+    await new Promise<void>((resolve, reject) => {
+      const req = http.request({ host: "127.0.0.1", port, method: "POST", path: "/v1/responses", headers: { host: HOST, authorization: `Bearer ${K.codex}`, "content-type": "application/json" } }, res => {
+        res.once("data", () => { res.destroy(); resolve(); });
+      });
+      req.on("error", reject);
+      req.end(JSON.stringify({ model, stream: true }));
+    });
+  }
+  await new Promise(resolve => setTimeout(resolve, 2300));
+  assert.equal(captured.find(r => r.model === "gpt-6-complete")?.status, 200);
+  assert.equal(captured.find(r => r.model === "gpt-6-aborted")?.status, 499);
+  assert.equal(captured.find(r => r.model === "gpt-6-incomplete-event")?.status, 499);
 });
