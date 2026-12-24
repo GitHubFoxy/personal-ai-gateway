@@ -120,7 +120,7 @@ if (!Number.isSafeInteger(RESPONSE_CAP) || RESPONSE_CAP < 1 || RESPONSE_CAP > BO
 }
 // Covers status/timing fields, bounded response headers (including double JSON
 // escaping) and diagnostics. The full request is measured after routing.
-const RESPONSE_RESERVE = RESPONSE_CAP * 6 + 256 * 1024;
+const RESPONSE_RESERVE = RESPONSE_CAP * (durable ? 6 : 1) + 256 * 1024;
 if (RESPONSE_CAP < BODY_CAP) console.warn(`response capture limited to ${RESPONSE_CAP} bytes by spool configuration`);
 if (RESPONSE_RESERVE >= spool.maxBytes) console.error("spool too small for admission; POSTs will be refused");
 
@@ -411,7 +411,6 @@ setInterval(() => { void flush(); }, FLUSH_INTERVAL_MS).unref();
 
 type Capture = { budget: number; release: () => void; force: () => void };
 const captures = new Map<string, Capture>();
-const serializedBytes = (row: Row) => Buffer.byteLength(JSON.stringify(row));
 
 // The body ceiling is chosen before forwarding and never reduced to free
 // queue capacity. Only exceptional diagnostic metadata can exceed its reserve.
@@ -421,7 +420,7 @@ function capturedRow(row: Row, budget: number): Row {
     row.res_body = Buffer.from(response).subarray(0, RESPONSE_CAP).toString("utf8");
     row.truncated = 1;
   }
-  if (serializedBytes(row) > budget) {
+  if (spool.rowBytes(row) > budget) {
     Object.assign(row, { res_headers: "{}", upstream: "", error: "capture metadata limit", truncated: 1 });
   }
   return row;
@@ -646,11 +645,11 @@ const server = http.createServer(async (req, res) => {
   let releaseLease: (() => void) | null = null;
   let budget = 0;
   if (post) {
-    // At most six JSON bytes per captured byte (control escapes). A chunked
-    // request has no trusted length and must reserve the full request allowance.
+    // Reserve JSON escapes on disk. In RAM allow for invalid request bytes
+    // expanding to UTF-8 replacement characters. Chunked lengths are unknown.
     const length = Number(req.headers["content-length"] ?? BODY_CAP);
     const requestLimit = Math.min(length, BODY_CAP);
-    budget = Math.min(spool.maxBytes, 6 * requestLimit + RESPONSE_RESERVE + 128 * 1024);
+    budget = Math.min(spool.maxBytes, (durable ? 6 : 3) * requestLimit + RESPONSE_RESERVE + 128 * 1024);
     if (budget <= RESPONSE_RESERVE || (length > budget && req.headers["content-length"])) {
       return void apiError(res, 503, "logging capacity too small");
     }
@@ -678,7 +677,7 @@ const server = http.createServer(async (req, res) => {
   };
   const admit = () => {
     if (!post) return true;
-    if (spool.failed || serializedBytes(base) + RESPONSE_RESERVE > budget) {
+    if (spool.failed || spool.rowBytes(base) + RESPONSE_RESERVE > budget) {
       releaseLease!();
       apiError(res, 503, "logging capacity too small");
       return false;
@@ -757,7 +756,7 @@ async function shutdown(signal: string): Promise<void> {
     console.log(`${signal}: shutdown complete`);
     process.exit(0);
   }
-  console.error(`${signal}: incomplete shutdown; pending=${spool.count} volatile=${spool.entries.filter(e => e.raw && !e.committed).length}`);
+  console.error(`${signal}: incomplete shutdown; pending=${spool.count} volatile=${spool.entries.filter(e => (!durable || e.raw) && !e.committed).length}`);
   process.exit(1);
 }
 for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { void shutdown(sig); });

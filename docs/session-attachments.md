@@ -34,20 +34,29 @@ recovered entry first checks for a committed id. All writer requests use the
 same HTTP session on one ClickHouse server with synchronous inserts. Never
 share a spool directory between processes.
 
-- The queue reserves bytes and one entry before forwarding a POST. Limits
-  default to 1 GiB and 10,000 entries. The byte limit covers serialized file
-  contents, including escaping, and RAM fallback entries. It excludes filesystem
-  overhead and transient buffers. Reservations use up to six bytes per captured
-  input byte plus metadata. A chunked request reserves the full request allowance.
-  The actual serialized request must fit alongside the response reserve.
-  A POST that cannot be accommodated receives 503 before forwarding.
+- Each POST reserves one entry and a byte budget before forwarding. Defaults
+  are 10,000 entries and 1 GiB. Define R as the smaller of Content-Length and
+  32 MiB (32 MiB for chunked input), and C as the response capture ceiling.
+  Allow 384 KiB per POST for metadata. Budget for pending rows separately.
+  The reservation is capped at the queue limit. The measured request plus
+  the response allowance must fit before forwarding, or the POST gets 503.
+- In memory, allow `3 × R + C + 384 KiB`. The request factor covers replacement
+  characters when decoding invalid UTF-8. Pending rows retain body strings,
+  charged by UTF-8 length, plus JSON metadata. Escaping happens at INSERT.
+  Six small concurrent POSTs with C = 32 MiB need about 195 MiB of budget.
+  This accounts for payloads, not process RSS or temporary serialization buffers.
+- On disk, allow `6 × (R + C) + 384 KiB` for JSON escaping. Pending files and
+  emergency RAM copies count by serialized size, excluding filesystem overhead.
+  For six concurrent POSTs with Content-Length up to 1 KiB each and
+  `responseCaptureBytes: 1048576`, reserve about 38.3 MiB. A 64 MiB queue
+  leaves over 25 MiB for backlog. Recalculate for chunked requests or a
+  larger capture ceiling. Six small POSTs at the full 32 MiB ceiling need
+  over 1,154 MiB before backlog.
 - The response capture ceiling defaults to 32 MiB. For small queues without
   an explicit `responseCaptureBytes`, it is reduced at startup to at most
   one twelfth of the bytes remaining after 256 KiB for metadata. A warning
-  reports a reduced ceiling. Choose `maxBytes` to fit at least six times the
-  configured response ceiling plus 256 KiB and the serialized request, multiplied
-  by desired concurrency, plus backlog capacity. Too little space prevents
-  admission. Capture limits set `truncated` and never shorten the forwarded stream.
+  reports a reduced ceiling. Capture limits set `truncated` and never shorten
+  the forwarded stream.
 - On a storage failure, the writer pauses new POSTs and reports 503 on health
   checks. Accepted captures use their reserved space in RAM. The writer retries
   disk publication and direct database delivery. Failed deletions are retried

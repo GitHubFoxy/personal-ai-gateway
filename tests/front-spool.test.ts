@@ -14,6 +14,7 @@ const HOST = "pag.test:9446";
 class FakeUpstream {
   delayMs = 0;
   holdSse = false;
+  open = new Set<http.ServerResponse>();
   response = JSON.stringify({ ok: true });
   seen: string[] = [];
   server: http.Server;
@@ -25,6 +26,8 @@ class FakeUpstream {
       req.on("end", () => {
         this.seen.push(req.url ?? "");
         if (this.holdSse) {
+          this.open.add(res);
+          res.on("close", () => this.open.delete(res));
           res.writeHead(200, { "content-type": "text/event-stream" }).write('data: {"type":"response.completed"}\n\n');
           return;
         }
@@ -427,3 +430,41 @@ test("INSERT-only legacy writer retries a timeout without SELECT or a disk direc
     assert.equal(ch.stored().length, 3);
   } finally { await up.close(); await ch.close(); }
 });
+
+for (const durable of [false, true]) {
+  test(`sixth POST reaches upstream with five open SSE streams (${durable ? "durable" : "default"})`, async t => {
+    const up = new FakeUpstream(), ch = new FakeClickHouse();
+    const dir = mkdtempSync(join(tmpdir(), "pag-concurrency-"));
+    const chPort = await ch.listen(), upPort = await up.listen();
+    const front = await startFront({ dir, chPort, upPort, ...(durable
+      ? { spool: { enabled: true, maxBytes: 64 * 1024 ** 2, responseCaptureBytes: 1024 ** 2 } }
+      : { extraConfig: { spool: undefined } }) });
+    const held: Promise<{ status: number; text: string }>[] = [];
+    try {
+      up.holdSse = true;
+      for (let i = 0; i < 5; i++) held.push(request(front.port, "/v1/responses", { stream: true }));
+      await waitFor(() => up.open.size === 5);
+      if (durable) await new Promise(resolve => setTimeout(resolve, 2000));
+      up.holdSse = false;
+      const start = Date.now();
+      const result = await request(front.port);
+      t.diagnostic(`status=${result.status} elapsed_ms=${Date.now() - start} forwarded=${up.seen.length} open=${up.open.size}`);
+      assert.equal(result.status, 200);
+      assert.equal(up.seen.length, 6);
+      assert.equal(up.open.size, 5);
+      await waitFor(() => ch.stored().length === 1);
+      for (const stream of up.open) stream.end();
+      for (const response of await Promise.all(held)) assert.match(response.text, /response.completed/);
+      assert.equal(await front.stop(), 0);
+      assert.equal(ch.stored().length, 6);
+      assert.equal(new Set(ch.stored().map(row => row.id)).size, 6);
+      assert.equal(existsSync(join(dir, "spool")), durable);
+    } finally {
+      for (const stream of up.open) stream.end();
+      await Promise.allSettled(held);
+      await front.kill();
+      await up.close();
+      await ch.close();
+    }
+  });
+}

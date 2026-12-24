@@ -59,3 +59,16 @@ test("a failed directory fsync retries publication without a second file", t => 
   spool.ack(spool.entries[0]);
   fs.rmdirSync(dir);
 });
+
+test("RAM accounts for body bytes without retaining JSON escapes", () => {
+  const capture = { ...row, res_body: "\0".repeat(50000) };
+  const spool = new Spool({ maxBytes: 60000, maxEntries: 2 });
+  assert.ok(Buffer.byteLength(JSON.stringify(capture)) > spool.maxBytes);
+  const entry = spool.write(capture);
+  assert.equal(entry.raw, undefined);
+  assert.deepEqual(entry.row, capture);
+  assert.equal(spool.bytes, spool.rowBytes(capture));
+  assert.throws(() => spool.write(capture), /unreserved/);
+  spool.ack(entry);
+  assert.equal(spool.bytes, 0);
+});

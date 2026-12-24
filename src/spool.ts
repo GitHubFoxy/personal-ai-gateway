@@ -105,13 +105,22 @@ export class Spool {
 
   get count(): number { return this.entries.length; }
 
+  // RAM entries retain the original strings. JSON escaping is transient at INSERT.
+  rowBytes(row: SpoolRow): number {
+    if (this.dir) return Buffer.byteLength(JSON.stringify(row));
+    const { req_body = "", res_body = "", ...metadata } = row;
+    return Buffer.byteLength(JSON.stringify(metadata)) + Buffer.byteLength(String(req_body)) + Buffer.byteLength(String(res_body));
+  }
+
   write(row: SpoolRow): SpoolEntry {
-    const raw = Buffer.from(JSON.stringify(row));
-    if (this.bytes + raw.length > this.maxBytes || this.count >= this.maxEntries) throw new Error("unreserved spool entry");
+    const raw = this.dir ? Buffer.from(JSON.stringify(row)) : undefined;
+    const bytes = raw?.length ?? this.rowBytes(row);
+    if (this.bytes + bytes > this.maxBytes || this.count >= this.maxEntries) throw new Error("unreserved spool entry");
     const file = this.dir ? join(this.dir, `pending-${Date.now()}-${randomUUID()}.json`) : "";
-    const entry = this.entry(file, raw.length, raw);
+    const entry: SpoolEntry = raw ? this.entry(file, bytes, raw)
+      : { file, bytes, row: { ...row }, needsCheck: false };
     this.entries.push(entry);
-    this.bytes += raw.length;
+    this.bytes += bytes;
     if (this.dir && !this.failed) {
       try { this.publish(entry); } catch { this.failed = true; }
     }
