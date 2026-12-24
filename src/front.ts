@@ -6,14 +6,27 @@
 import http from "node:http";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { canTranslate, normalizeDecisions, parseDecision, toProviderDecision } from "./decisions.ts";
 import { redactHeaders, sessionId } from "./capture.ts";
+import { encodeAttachmentBody } from "./attachments.ts";
+import { checkedEndpoint, clickHouseError, writerInsert, DEDUP_COLUMN, storageNames, type AttachmentSettings, type StorageNames } from "./storage.ts";
 import { filterModelList, givenKey, plan, resolveKey, type ClientKey, type Prefixes, type Scope, type Settings } from "./routing.ts";
 import { loadSettings, saveSettings, validateSettings } from "./settings.ts";
 import { handleAdmin, type AdminCfg } from "./admin.ts";
 import { queryLogs, type LogQuery } from "./logs.ts";
+import { Spool, type SpoolEntry, type SpoolRow } from "./spool.ts";
 
 type Route = { name: string; protocol: "systemone" | "openai"; url: string; keyFile: string; model: string; omitModel?: boolean; enabled?: boolean };
+type SpoolConfig = {
+  dir?: string;
+  maxBytes?: number;
+  maxEntries?: number;
+  insertTimeoutMs?: number;
+  shutdownTimeoutMs?: number;
+  backpressureTimeoutMs?: number;
+  flushIntervalMs?: number;
+};
 type Config = {
   listen: { host: string; port: number };
   upstream: string;
@@ -25,12 +38,16 @@ type Config = {
   settingsFile: string;
   admin: AdminCfg;
   clickhouse: { url: string; user: string; passFile: string; readUser?: string; readPassFile?: string };
+  attachments?: AttachmentSettings;
+  spool?: SpoolConfig;
   decisions: { alias: string; routes: Route[] };
 };
 
-const cfg: Config = JSON.parse(readFileSync(process.env.PAG_FRONT_CONFIG ?? "config.json", "utf8"));
+const configPath = process.env.PAG_FRONT_CONFIG ?? "config.json";
+const cfg: Config = JSON.parse(readFileSync(configPath, "utf8"));
 const secret = (f: string) => readFileSync(f, "utf8").trim();
 const clientKey = Buffer.from(secret(cfg.clientKeyFile));
+checkedEndpoint(cfg.clickhouse.url);
 const chPass = secret(cfg.clickhouse.passFile);
 const clientKeys: ClientKey[] = [
   { name: "legacy", scope: "all", key: clientKey },
@@ -44,6 +61,29 @@ for (const k of clientKeys) {
 let settings: Settings = loadSettings(cfg.settingsFile, cfg.providers);
 console.log("provider settings:", JSON.stringify(settings));
 const csrf = randomBytes(32).toString("base64url");
+const attachmentCfg = cfg.attachments?.deduplicate ? cfg.attachments : null;
+const attachNames: StorageNames | null = attachmentCfg ? storageNames(attachmentCfg) : null;
+const inlineNames = storageNames(cfg.attachments ?? {});
+if (attachmentCfg && attachNames) {
+  if (attachNames.requests === attachNames.source) throw new Error("attachments.requestsTable must differ from sourceTable");
+  if (attachmentCfg.minBytes !== undefined && (!Number.isInteger(attachmentCfg.minBytes) || attachmentCfg.minBytes < 4)) throw new Error("attachments.minBytes must be an integer >= 4");
+  if (attachmentCfg.maxAttachments !== undefined && (!Number.isInteger(attachmentCfg.maxAttachments) || attachmentCfg.maxAttachments < 1)) throw new Error("attachments.maxAttachments must be a positive integer");
+  if (attachmentCfg.maxMarkers !== undefined && (!Number.isInteger(attachmentCfg.maxMarkers) || attachmentCfg.maxMarkers < 1)) throw new Error("attachments.maxMarkers must be a positive integer");
+}
+const spoolCfg = cfg.spool ?? {};
+const spool = new Spool({
+  dir: resolve(spoolCfg.dir ?? resolve(dirname(configPath), "spool")),
+  maxBytes: spoolCfg.maxBytes ?? 64 * 1024 * 1024,
+  maxEntries: spoolCfg.maxEntries ?? 10_000,
+});
+const INSERT_TIMEOUT_MS = spoolCfg.insertTimeoutMs ?? 30_000;
+const SHUTDOWN_TIMEOUT_MS = spoolCfg.shutdownTimeoutMs ?? 30_000;
+const BACKPRESSURE_TIMEOUT_MS = spoolCfg.backpressureTimeoutMs ?? 10_000;
+const FLUSH_INTERVAL_MS = spoolCfg.flushIntervalMs ?? 2000;
+for (const [name, value] of Object.entries({ INSERT_TIMEOUT_MS, SHUTDOWN_TIMEOUT_MS, BACKPRESSURE_TIMEOUT_MS, FLUSH_INTERVAL_MS })) {
+  if (!Number.isSafeInteger(value) || value < 1 || value > 2_147_483_647) throw new Error(`spool.${name} must be positive`);
+}
+
 const adminCtx = {
   cfg: cfg.admin, csrf, prefixes: cfg.providers,
   keys: [{ name: "legacy", scope: "all", file: cfg.clientKeyFile }, ...(cfg.clientKeys ?? []).map(k => ({ name: k.name, scope: k.scope, file: k.file }))],
@@ -67,29 +107,287 @@ const adminCtx = {
 const routes = cfg.decisions.routes.filter(r => r.enabled !== false).map(r => ({ ...r, key: secret(r.keyFile) }));
 const upstream = new URL(cfg.upstream);
 const BODY_CAP = 32 * 1024 * 1024; // stored per body; forwarding is never truncated
-const QUEUE_CAP = 2000;
 
-type Row = Record<string, string | number>;
-const queue: Row[] = [];
+type Row = SpoolRow;
+const queue: SpoolEntry[] = [...spool.entries];
 
-async function flush(): Promise<void> {
-  if (!queue.length) return;
-  const batch = queue.splice(0);
+function chUrl(query: string): string {
+  const u = new URL(cfg.clickhouse.url);
+  u.searchParams.set("query", query);
+  u.searchParams.set("async_insert", "0");
+  u.searchParams.set("wait_end_of_query", "1");
+  // A retry probe cannot overtake the original INSERT after a lost HTTP response.
+  u.searchParams.set("session_id", "pag-writer-" + inlineNames.source);
+  if (query.startsWith("INSERT INTO")) u.searchParams.set("query_id", "pag-write-" + inlineNames.source + "-" + randomUUID());
+  if (!u.searchParams.has("date_time_input_format")) u.searchParams.set("date_time_input_format", "best_effort");
+  return u.toString();
+}
+
+async function queryText(sql: string, timeoutMs = INSERT_TIMEOUT_MS): Promise<string> {
+  const r = await fetch(chUrl(sql), {
+    method: "POST",
+    redirect: "error",
+    headers: { "X-ClickHouse-User": cfg.clickhouse.user, "X-ClickHouse-Key": chPass },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!r.ok) throw await clickHouseError(r);
+  return await r.text();
+}
+
+async function insertRows(table: string, rows: Row[]): Promise<void> {
+  if (!rows.length) return;
+  const r = await fetch(chUrl(writerInsert(inlineNames, table, schemaGeneration, !!attachmentCfg)), {
+    method: "POST",
+    redirect: "error",
+    headers: { "X-ClickHouse-User": cfg.clickhouse.user, "X-ClickHouse-Key": chPass },
+    body: rows.map(x => JSON.stringify(x)).join("\n"),
+    signal: AbortSignal.timeout(INSERT_TIMEOUT_MS),
+  });
+  if (!r.ok) throw await clickHouseError(r);
+}
+
+function sqlStr(s: string): string {
+  return "'" + s.replace(/\\/g, "\\\\").replace(/'/g, "\\'") + "'";
+}
+
+type Control = { mode: string; generation: number; active_table: string; source_table?: string; requests_table?: string };
+let schemaGeneration: number | null = null;
+
+async function readControl(): Promise<Control | null> {
+  if (!cfg.attachments) return null;
+  const table = inlineNames.control;
+  const [db, source] = inlineNames.source.split(".");
   try {
-    const q = encodeURIComponent("INSERT INTO pag.requests FORMAT JSONEachRow");
-    const r = await fetch(`${cfg.clickhouse.url}/?query=${q}&date_time_input_format=best_effort`, {
-      method: "POST",
-      headers: { "X-ClickHouse-User": cfg.clickhouse.user, "X-ClickHouse-Key": chPass },
-      body: batch.map(x => JSON.stringify(x)).join("\n"),
-    });
-    if (!r.ok) throw new Error((await r.text()).slice(0, 300));
+    const text = await queryText(`SELECT mode, generation, active_table, source_table, requests_table, attachments_table, view_table, dictionary_table,
+      (SELECT engine FROM system.tables WHERE database = '${db}' AND name = '${source}') AS source_engine
+      FROM ${table} FINAL WHERE name = 'storage' ORDER BY updated_at DESC LIMIT 1 FORMAT JSONEachRow`, 5000);
+    const line = text.split("\n").find(Boolean);
+    if (!line) return null;
+    const row = JSON.parse(line) as Record<string, unknown>;
+    if (!Number.isSafeInteger(Number(row.generation)) || Number(row.generation) < 0 ||
+        row.source_table !== inlineNames.source || row.requests_table !== inlineNames.requests ||
+        row.attachments_table !== inlineNames.attachments || row.view_table !== inlineNames.view ||
+        row.dictionary_table !== inlineNames.dict) throw new Error("storage control does not match configuration");
+    if ((row.mode === "dedup" && row.source_engine !== "View") ||
+        (row.mode === "inline" && row.source_engine !== "MergeTree")) throw new Error("inactive storage schema: source engine mismatch");
+    return { mode: String(row.mode), generation: Number(row.generation), active_table: String(row.active_table), source_table: String(row.source_table), requests_table: String(row.requests_table) };
   } catch (e) {
-    console.error("clickhouse insert failed:", (e as Error).message);
-    queue.unshift(...batch);
-    if (queue.length > QUEUE_CAP) queue.splice(0, queue.length - QUEUE_CAP); // drop oldest
+    const msg = (e as Error).message;
+    if (/UNKNOWN_TABLE|doesn't exist|unknown table/i.test(msg)) return null;
+    throw e;
   }
 }
-setInterval(flush, 2000).unref();
+
+async function assertSchemaAtStartup(): Promise<void> {
+  if (!cfg.attachments) return;
+  const ctl = await readControl().catch(e => {
+    // Before prepare, disabled capture must still start during a database outage.
+    if (!attachmentCfg && (e instanceof TypeError || e instanceof DOMException)) return null;
+    throw e;
+  });
+  if (!ctl) {
+    if (attachmentCfg) throw new Error("storage control table is missing; run migration prepare and switch first");
+    return; // legacy inline setup before prepare
+  }
+  if (attachmentCfg) {
+    if (ctl.mode !== "dedup" || ctl.active_table !== attachNames!.requests) throw new Error(`inactive storage schema: expected dedup/${attachNames!.requests}, got ${ctl.mode}/${ctl.active_table}`);
+  } else {
+    if (ctl.mode !== "inline" || ctl.active_table !== inlineNames.source) throw new Error(`inactive storage schema: expected inline/${inlineNames.source}, got ${ctl.mode}/${ctl.active_table}`);
+  }
+  schemaGeneration = ctl.generation;
+}
+
+async function schemaForWrite(): Promise<"ok" | "pause"> {
+  if (!cfg.attachments) return "ok";
+  const ctl = await readControl();
+  if (!ctl) {
+    if (attachmentCfg || schemaGeneration !== null) throw new Error("storage control table is missing");
+    return "ok";
+  }
+  if (ctl.mode === "switching") return "pause";
+  if (attachmentCfg) {
+    if (ctl.mode !== "dedup" || ctl.active_table !== attachNames!.requests) throw new Error(`inactive storage schema: refusing dedup write into ${ctl.mode}/${ctl.active_table}`);
+  } else {
+    if (ctl.mode !== "inline" || ctl.active_table !== inlineNames.source) throw new Error(`inactive storage schema: refusing inline write into ${ctl.mode}/${ctl.active_table}`);
+  }
+  if (schemaGeneration === null) schemaGeneration = ctl.generation;
+  if (schemaGeneration !== null && ctl.generation !== schemaGeneration) throw new Error("storage generation changed; restart pag-front");
+  return "ok";
+}
+
+function chunkRows(rows: Row[], maxBytes = 8 * 1024 * 1024): Row[][] {
+  const chunks: Row[][] = [];
+  let cur: Row[] = [], bytes = 0;
+  for (const row of rows) {
+    const n = Buffer.byteLength(JSON.stringify(row), "utf8") + 1;
+    if (cur.length && bytes + n > maxBytes) { chunks.push(cur); cur = []; bytes = 0; }
+    cur.push(row); bytes += n;
+  }
+  if (cur.length) chunks.push(cur);
+  return chunks;
+}
+
+function attachmentStorageKey(session: string, hash: string, length: number): string {
+  return `${session}\0${hash}:${length}`;
+}
+
+async function lookupValidAttachments(table: string, attachments: Map<string, { session_id: string; hash: string; length: number; data: string }>): Promise<Set<string>> {
+  const valid = new Set<string>();
+  if (!attachments.size) return valid;
+  const hashes = [...new Set([...attachments.values()].map(a => a.hash))];
+  if (hashes.length > 500) throw new Error("attachment lookup batch too large");
+  const sql = `SELECT session_id, hash, length, length(data) AS dlen, lower(hex(SHA256(data))) AS chash FROM ${table} FINAL WHERE hash IN (${hashes.map(sqlStr).join(",")}) FORMAT JSONEachRow`;
+  const text = await queryText(sql);
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    const row = JSON.parse(line) as Record<string, unknown>;
+    const session = String(row.session_id);
+    const hash = String(row.hash);
+    const length = Number(row.length);
+    const key = attachmentStorageKey(session, hash, length);
+    if (!attachments.has(key)) continue;
+    if (Number(row.dlen) === length && String(row.chash).toLowerCase() === hash.toLowerCase()) valid.add(key);
+  }
+  return valid;
+}
+
+function chunkById(entries: { entry: SpoolEntry; row: Row }[], maxIds = 256): { entry: SpoolEntry; row: Row }[][] {
+  const out: { entry: SpoolEntry; row: Row }[][] = [];
+  for (let i = 0; i < entries.length; i += maxIds) out.push(entries.slice(i, i + maxIds));
+  return out;
+}
+
+async function filterExistingRequests(table: string, prepared: { entry: SpoolEntry; row: Row }[]): Promise<{ entry: SpoolEntry; row: Row }[]> {
+  const checked = prepared.filter(p => p.entry.needsCheck);
+  if (!checked.length) return prepared;
+  const existing = new Set<string>();
+  for (const chunk of chunkById(checked)) {
+    const ids = chunk.map(p => String(p.row.id));
+    for (const id of ids) if (!/^[0-9a-f-]{36}$/i.test(id)) throw new Error("invalid request id in spool");
+    const text = await queryText(`SELECT DISTINCT toString(id) AS id FROM ${table} WHERE id IN (${ids.map(id => `toUUID('${id}')`).join(",")}) FORMAT TabSeparated`);
+    for (const line of text.split("\n")) if (line.trim()) existing.add(line.trim());
+  }
+  const remaining: { entry: SpoolEntry; row: Row }[] = [];
+  for (const p of prepared) {
+    if (p.entry.needsCheck && existing.has(String(p.row.id))) { spool.ack(p.entry); continue; }
+    remaining.push(p);
+  }
+  return remaining;
+}
+
+type HandleResult = { ok: boolean; failed: SpoolEntry[]; pause?: boolean };
+type Prepared = { entry: SpoolEntry; original: Row; row: Row; dedup: boolean };
+
+async function handleEntries(entries: SpoolEntry[]): Promise<HandleResult> {
+  if (!attachmentCfg || !attachNames) {
+    const schema = await schemaForWrite();
+    if (schema === "pause") return { ok: false, failed: entries, pause: true };
+    let prepared = entries.map(entry => ({ entry, row: entry.row }));
+    prepared = await filterExistingRequests(inlineNames.source, prepared);
+    if (!prepared.length) return { ok: true, failed: [] };
+    try {
+      for (const chunk of chunkRows(prepared.map(p => p.row))) await insertRows(inlineNames.source, chunk);
+    } catch (e) {
+      console.error("clickhouse insert failed; keeping pending rows");
+      return { ok: false, failed: prepared.map(p => p.entry) };
+    }
+    for (const p of prepared) spool.ack(p.entry);
+    return { ok: true, failed: [] };
+  }
+
+  let schema = await schemaForWrite();
+  if (schema === "pause") return { ok: false, failed: entries, pause: true };
+  const attachments = new Map<string, { session_id: string; hash: string; length: number; data: string }>();
+  const prepared: Prepared[] = [];
+  for (const entry of entries) {
+    const original = entry.row;
+    const session = String(original.session_id ?? "");
+    const enc = encodeAttachmentBody(String(original.req_body ?? ""), {
+      sessionId: session,
+      truncated: Number(original.truncated ?? 0) !== 0,
+      minBytes: attachmentCfg.minBytes,
+      maxAttachments: attachmentCfg.maxAttachments,
+      maxMarkers: attachmentCfg.maxMarkers,
+    });
+    if (enc.dedup) {
+      for (const a of enc.attachments) {
+        const key = attachmentStorageKey(session, a.hash, a.length);
+        const existing = attachments.get(key);
+        if (existing && existing.data !== a.data) throw new Error("attachment hash collision");
+        if (!existing) attachments.set(key, { session_id: session, hash: a.hash, length: a.length, data: a.data });
+      }
+      prepared.push({ entry, original, row: { ...original, req_body: enc.encoded, [DEDUP_COLUMN]: 1 }, dedup: true });
+    } else {
+      prepared.push({ entry, original, row: { ...original, [DEDUP_COLUMN]: 0 }, dedup: false });
+    }
+  }
+  if (attachments.size) {
+    let attachmentsOk = true;
+    try {
+      const valid = await lookupValidAttachments(attachNames.attachments, attachments);
+      const missing = [...attachments.entries()].filter(([key]) => !valid.has(key)).map(([, row]) => row);
+      for (const chunk of chunkRows(missing as unknown as Row[])) await insertRows(attachNames.attachments, chunk);
+      if (missing.length) {
+        try { await queryText(`SYSTEM RELOAD DICTIONARY ${attachNames.dict}`, 5000); }
+        catch { throw new Error("dictionary refresh failed"); }
+      }
+    } catch (e) {
+      console.error("clickhouse attachment write failed, storing bodies inline");
+      attachmentsOk = false;
+    }
+    if (!attachmentsOk) {
+      for (let i = 0; i < prepared.length; i++) {
+        if (prepared[i].dedup) prepared[i] = { ...prepared[i], row: { ...prepared[i].original, [DEDUP_COLUMN]: 0 }, dedup: false };
+      }
+    }
+  }
+  schema = await schemaForWrite();
+  if (schema === "pause") return { ok: false, failed: entries, pause: true };
+  let pending = prepared.map(p => ({ entry: p.entry, row: p.row }));
+  pending = await filterExistingRequests(attachNames.requests, pending);
+  if (!pending.length) return { ok: true, failed: [] };
+  try {
+    for (const chunk of chunkRows(pending.map(p => p.row))) await insertRows(attachNames.requests, chunk);
+  } catch (e) {
+    console.error("clickhouse insert failed; keeping pending rows");
+    return { ok: false, failed: pending.map(p => p.entry) };
+  }
+  for (const p of pending) spool.ack(p.entry);
+  return { ok: true, failed: [] };
+}
+
+let activeFlush: Promise<boolean> | null = null;
+function flush(): Promise<boolean> {
+  if (activeFlush) return activeFlush;
+  activeFlush = (async () => {
+    if (!queue.length) return true;
+    let size = 0, count = 0;
+    for (const entry of queue) {
+      if (count >= 128 || (count && size + entry.bytes > 8 * 1024 * 1024)) break;
+      size += entry.bytes;
+      count++;
+    }
+    const batch = queue.splice(0, count);
+    let result: HandleResult;
+    try {
+      result = await handleEntries(batch);
+    } catch (e) {
+      console.error("clickhouse flush failed; keeping pending rows");
+      result = { ok: false, failed: batch };
+    }
+    if (result.ok) return true;
+    for (const entry of result.failed) entry.needsCheck = true;
+    queue.unshift(...result.failed.filter(entry => spool.entries.includes(entry)));
+    return false;
+  })().finally(() => { activeFlush = null; });
+  return activeFlush;
+}
+setInterval(() => { void flush(); }, FLUSH_INTERVAL_MS).unref();
+
+function enqueueRow(row: Row): void {
+  const entry = spool.write(row);
+  queue.push(entry);
+}
 
 const cap = (b: Buffer): [string, number] => b.length > BODY_CAP ? [b.subarray(0, BODY_CAP).toString("utf8"), 1] : [b.toString("utf8"), 0];
 const jsonOrUndefined = (b: Buffer): any => { try { return JSON.parse(b.toString("utf8")); } catch { return undefined; } };
@@ -118,7 +416,7 @@ async function decisions(req: http.IncomingMessage, res: http.ServerResponse, ba
   const start = Date.now();
   const done = (status: number, body: unknown, upstreamName = "", error = "") => {
     const text = send(res, status, body);
-    queue.push({ ...base, status, duration_ms: Date.now() - start, upstream: upstreamName, error, res_body: text, res_headers: "{}" });
+    enqueueRow({ ...base, status, duration_ms: Date.now() - start, upstream: upstreamName, error, res_body: text, res_headers: "{}" });
   };
   if (!authorized(req)) return done(401, { error: "invalid key" });
   const body = jsonOrUndefined(reqBody);
@@ -161,7 +459,7 @@ function forwardFor(req: http.IncomingMessage, path: string, query: URLSearchPar
 }
 
 function apiError(res: http.ServerResponse, status: number, message: string): string {
-  const type = status === 403 ? "permission_error" : status === 401 ? "authentication_error" : "invalid_request_error";
+  const type = status === 403 ? "permission_error" : status === 401 ? "authentication_error" : status === 503 ? "overloaded_error" : "invalid_request_error";
   return send(res, status, { type: "error", error: { type, code: status, message } });
 }
 
@@ -176,7 +474,7 @@ async function proxy(req: http.IncomingMessage, res: http.ServerResponse, base: 
     finished = true;
     if (!log) return;
     const [res_body, t2] = cap(Buffer.concat(out));
-    queue.push({ ...base, status, duration_ms: Date.now() - start, ttft_ms: ttft, error, res_headers: resHeaders, res_body, truncated: (base.truncated as number) | t2 | (outSize > BODY_CAP ? 1 : 0) });
+    enqueueRow({ ...base, status, duration_ms: Date.now() - start, ttft_ms: ttft, error, res_headers: resHeaders, res_body, truncated: (base.truncated as number) | t2 | (outSize > BODY_CAP ? 1 : 0) });
   };
   const headers: http.OutgoingHttpHeaders = fwd ? { ...fwd.headers } : { ...req.headers };
   delete headers.host;
@@ -236,9 +534,38 @@ function hasCompletedResponse(body: Buffer): boolean {
   });
 }
 
+let shuttingDown = false;
+let reservedBytes = 0;
+let reservedEntries = 0;
+function spoolHasRoom(estimate: number): boolean {
+  return spool.bytes + reservedBytes + estimate <= spool.maxBytes && spool.count + reservedEntries + 1 <= spool.maxEntries;
+}
+async function acquireSpoolLease(estimate: number): Promise<(() => void) | null> {
+  const want = Math.min(Math.max(1, estimate), spool.maxBytes);
+  const deadline = Date.now() + BACKPRESSURE_TIMEOUT_MS;
+  for (;;) {
+    if (shuttingDown) return null;
+    if (spoolHasRoom(want)) {
+      reservedBytes += want;
+      reservedEntries++;
+      let released = false;
+      return () => {
+        if (released) return;
+        released = true;
+        reservedBytes = Math.max(0, reservedBytes - want);
+        reservedEntries = Math.max(0, reservedEntries - 1);
+      };
+    }
+    const left = deadline - Date.now();
+    if (left <= 0) return null;
+    await new Promise(r => setTimeout(r, Math.min(25, left)));
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   const path = (req.url ?? "/").split("?")[0];
   if (path === "/healthz") return void res.end("ok");
+  if (shuttingDown) return void apiError(res, 503, "server is shutting down");
   try {
     if (await handleAdmin(req, res, path, adminCtx)) return;
   } catch (e) {
@@ -247,8 +574,21 @@ const server = http.createServer(async (req, res) => {
     return;
   }
   const post = req.method === "POST";
+
+  let releaseLease: (() => void) | null = null;
+  if (post) {
+    const length = Number(req.headers["content-length"] ?? 0);
+    releaseLease = await acquireSpoolLease(Math.min(length, BODY_CAP) + 16 * 1024);
+    if (!releaseLease) return void apiError(res, 503, "logging queue is full; retry later");
+    const release = releaseLease;
+    if (path !== "/v1/decisions") {
+      res.once("finish", release);
+      res.once("close", release);
+    }
+  }
   let reqBody: Buffer;
-  try { reqBody = await readBody(req); } catch { return void res.destroy(); }
+  try { reqBody = await readBody(req); } catch { releaseLease?.(); return void res.destroy(); }
+  if (res.destroyed) { releaseLease?.(); return; }
   const parsed = post ? jsonOrUndefined(reqBody) : undefined;
   const [req_body, truncated] = cap(reqBody);
   const base: Row = {
@@ -258,7 +598,7 @@ const server = http.createServer(async (req, res) => {
     session_id: sessionId(req.headers, parsed), model: String(parsed?.model ?? ""), stream: parsed?.stream === true ? 1 : 0,
     upstream: "", error: "", truncated, req_headers: redactHeaders(req.headers), req_body, res_headers: "{}", res_body: "",
   };
-  if (post && path === "/v1/decisions") return decisions(req, res, base, reqBody);
+  if (post && path === "/v1/decisions") return decisions(req, res, base, reqBody).finally(releaseLease!);
   const query = new URLSearchParams((req.url ?? "").split("?")[1] ?? "");
   const key = resolveKey(givenKey(req.headers, query), clientKeys);
   // Unknown or missing key: forward untouched, CLIProxyAPI answers as before (401, management panel).
@@ -268,7 +608,7 @@ const server = http.createServer(async (req, res) => {
   base.req_headers = JSON.stringify({ ...JSON.parse(base.req_headers as string), "x-pag-key": key.name });
   if (!p.ok) {
     const text = apiError(res, p.status, p.error);
-    if (post) queue.push({ ...base, status: p.status, error: p.error, res_body: text });
+    if (post) enqueueRow({ ...base, status: p.status, error: p.error, res_body: text });
     return;
   }
   base.upstream = p.provider;
@@ -277,9 +617,54 @@ const server = http.createServer(async (req, res) => {
 });
 server.requestTimeout = 0;
 server.timeout = 0;
+
+function sleep(ms: number): Promise<void> { return new Promise(r => setTimeout(r, ms)); }
+
+function closeHttpServer(): Promise<void> {
+  return new Promise(resolve => {
+    if (!server.listening) return resolve();
+    let done = false;
+    const finish = () => { if (done) return; done = true; clearInterval(iv); resolve(); };
+    server.close(() => finish());
+    server.closeIdleConnections?.();
+    const iv = setInterval(() => server.closeIdleConnections?.(), 25);
+    iv.unref();
+  });
+}
+
+async function shutdown(signal: string): Promise<void> {
+  if (shuttingDown) {
+    console.error(`${signal}: second signal, exiting without waiting`);
+    process.exit(1);
+  }
+  shuttingDown = true;
+  const deadline = Date.now() + SHUTDOWN_TIMEOUT_MS;
+  let closed = false;
+  const closedPromise = closeHttpServer().then(async () => {
+    while (reservedEntries) await sleep(10);
+    closed = true;
+  });
+  await Promise.race([closedPromise, sleep(Math.max(0, deadline - Date.now()))]);
+  if (!closed) {
+    console.error(`${signal}: active connections did not close before shutdown timeout; spool kept for recovery`);
+    process.exit(1);
+  }
+  while ((queue.length > 0 || activeFlush) && Date.now() < deadline) {
+    const waitMs = Math.min(100, Math.max(1, deadline - Date.now()));
+    const ok = await Promise.race([flush().catch(() => false), sleep(waitMs)]);
+    if (ok === false) await sleep(waitMs);
+  }
+  if (spool.count === 0 && queue.length === 0 && !activeFlush) {
+    console.log(`${signal}: shutdown complete`);
+    process.exit(0);
+  }
+  console.error(`${signal}: ${queue.length} spool entries remain; exiting nonzero; spool kept for recovery`);
+  process.exit(1);
+}
+for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { void shutdown(sig); });
+
+await assertSchemaAtStartup();
 server.listen(cfg.listen.port, cfg.listen.host, () => {
   const a = server.address();
   console.log(`pag-front on ${cfg.listen.host}:${typeof a === "object" && a ? a.port : cfg.listen.port} -> ${cfg.upstream}`);
 });
-
-for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { server.close(); flush().finally(() => process.exit(0)); });
