@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import http from "node:http";
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdtempSync, writeFileSync, readdirSync, statSync } from "node:fs";
+import { renameSync, existsSync, mkdtempSync, writeFileSync, readdirSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
@@ -13,6 +13,8 @@ const HOST = "pag.test:9446";
 
 class FakeUpstream {
   delayMs = 0;
+  holdSse = false;
+  response = JSON.stringify({ ok: true });
   seen: string[] = [];
   server: http.Server;
   sockets = new Set<Socket>();
@@ -22,7 +24,11 @@ class FakeUpstream {
       req.on("data", c => (b += c));
       req.on("end", () => {
         this.seen.push(req.url ?? "");
-        setTimeout(() => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ok: true })), this.delayMs);
+        if (this.holdSse) {
+          res.writeHead(200, { "content-type": "text/event-stream" }).write('data: {"type":"response.completed"}\n\n');
+          return;
+        }
+        setTimeout(() => res.writeHead(200, { "content-type": "application/json" }).end(this.response), this.delayMs);
       });
     });
     this.server.on("connection", s => { this.sockets.add(s); s.on("close", () => this.sockets.delete(s)); });
@@ -36,6 +42,8 @@ class FakeClickHouse {
   control: Record<string, unknown> | null = null;
   insertDelay = 0;
   hang = false;
+  denySelect = false;
+  selectCalls = 0;
   storeThenFail = 0;
   insertStarted = 0;
   insertCalls = 0;
@@ -76,6 +84,8 @@ class FakeClickHouse {
           return;
         }
         if (q.startsWith("SELECT DISTINCT toString(id)")) {
+          this.selectCalls++;
+          if (this.denySelect) { res.writeHead(403).end(); return; }
           const table = /FROM (\S+)/.exec(q)?.[1] ?? "";
           const ids = (this.rows.get(table) ?? []).map(r => String(r.id));
           res.writeHead(200, { "content-type": "text/plain" }).end(ids.join("\n") + (ids.length ? "\n" : ""));
@@ -129,14 +139,15 @@ async function startFront(opts: { dir: string; chPort: number; upPort: number; s
   };
 }
 
-function request(port: number, path = "/v1/messages", body: unknown = { model: "claude-haiku-5-5" }): Promise<{ status: number; text: string }> {
+function request(port: number, path = "/v1/messages", body: unknown = { model: "claude-haiku-5-5" }, chunked = false): Promise<{ status: number; text: string }> {
   const data = JSON.stringify(body);
   return new Promise((resolve, reject) => {
     const r = http.request({ host: "127.0.0.1", port, method: "POST", path, headers: { host: HOST, authorization: "Bearer " + KEY, "content-type": "application/json" } }, res => {
       let t = ""; res.on("data", c => (t += c)); res.on("end", () => resolve({ status: res.statusCode ?? 0, text: t }));
     });
     r.on("error", reject);
-    r.end(data);
+    if (chunked) r.write(data);
+    r.end(chunked ? undefined : data);
   });
 }
 
@@ -303,5 +314,116 @@ test("front refuses inactive schema at startup and pauses while migration is swi
     const code = await front.stop();
     assert.notEqual(code, 0);
     assert.equal(spoolFiles(dir).length, 1);
+  } finally { await up.close(); await ch.close(); }
+});
+
+test("shutdown deadline snapshots a completed SSE still held open exactly once", async () => {
+  const up = new FakeUpstream(), ch = new FakeClickHouse();
+  up.holdSse = true;
+  const dir = mkdtempSync(join(tmpdir(), "pag-open-sse-"));
+  const chPort = await ch.listen(), upPort = await up.listen();
+  ch.hang = true;
+  const front = await startFront({ dir, chPort, upPort, spool: { shutdownTimeoutMs: 250 } });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const r = http.request({ host: "127.0.0.1", port: front.port, path: "/v1/responses", method: "POST" }, res => {
+        assert.equal(res.statusCode, 200);
+        res.once("data", data => { assert.match(String(data), /response.completed/); resolve(); });
+        res.on("error", () => {});
+      });
+      r.on("error", reject);
+      r.end("{}");
+    });
+    assert.equal(spoolFiles(dir).length, 0);
+    assert.equal(await front.stop(), 1);
+    assert.equal(spoolFiles(dir).length, 1);
+    ch.hang = false;
+    const replay = await startFront({ dir, chPort, upPort });
+    await waitFor(() => ch.stored().length === 1);
+    assert.equal(await replay.stop(), 0);
+    assert.equal(ch.stored().length, 1);
+    assert.equal(ch.stored()[0].status, 200);
+    assert.equal(ch.stored()[0].truncated, 0);
+    assert.match(String(ch.stored()[0].res_body), /response.completed/);
+  } finally { await up.close(); await ch.close(); }
+});
+
+test("disk outage stops new admission, retains accepted rows and resumes after repair", async () => {
+  const up = new FakeUpstream(), ch = new FakeClickHouse();
+  const dir = mkdtempSync(join(tmpdir(), "pag-offline-"));
+  const front = await startFront({ dir, chPort: await ch.listen(), upPort: await up.listen(), spool: { insertTimeoutMs: 200 } });
+  try {
+    ch.hang = true;
+    up.delayMs = 150;
+    const requests = [request(front.port), request(front.port)];
+    await waitFor(() => up.seen.length === 2);
+    renameSync(join(dir, "spool"), join(dir, "offline"));
+    assert.deepEqual((await Promise.all(requests)).map(r => r.status), [200, 200]);
+    assert.equal((await request(front.port)).status, 503);
+    assert.equal(up.seen.length, 2);
+    renameSync(join(dir, "offline"), join(dir, "spool"));
+    await waitFor(() => spoolFiles(dir).length === 2);
+    ch.hang = false;
+    await waitFor(() => ch.stored().length === 2);
+    assert.equal((await request(front.port)).status, 200);
+    assert.equal(await front.stop(), 0);
+    assert.equal(new Set(ch.stored().map(r => r.id)).size, 3);
+    assert.equal(ch.stored().length, 3);
+  } finally { await up.close(); await ch.close(); }
+});
+
+test("hard byte quota covers escaped chunked requests, responses and simultaneous reservations", async () => {
+  const up = new FakeUpstream(), ch = new FakeClickHouse();
+  const dir = mkdtempSync(join(tmpdir(), "pag-quota-"));
+  const chPort = await ch.listen(), upPort = await up.listen();
+  const tiny = await startFront({ dir, chPort, upPort, spool: { maxBytes: 1024 } });
+  try {
+    const large = { model: "claude-haiku-5-5", data: "x".repeat(50000) };
+    for (const chunked of [true, false]) assert.equal((await request(tiny.port, "/v1/messages", large, chunked)).status, 503);
+    assert.equal(up.seen.length, 0);
+    assert.equal(await tiny.stop(), 0);
+    ch.hang = true;
+    up.response = "\0".repeat(50000);
+    const maxBytes = 6 * 50000 + 256 * 1024 + 8192;
+    const front = await startFront({ dir, chPort, upPort, spool: { maxBytes, responseCaptureBytes: 50000, insertTimeoutMs: 200 } });
+    assert.equal((await request(front.port, "/v1/messages", { ...large, data: "\\".repeat(3500) }, true)).status, 503);
+    const results = await Promise.all([request(front.port), request(front.port)]);
+    assert.deepEqual(results.map(r => r.status).sort(), [200, 503]);
+    assert.equal(results.find(r => r.status === 200)!.text, up.response);
+    assert.equal(up.seen.length, 1);
+    const files = spoolFiles(dir);
+    assert.equal(files.length, 1);
+    assert.ok(statSync(join(dir, "spool", files[0])).size <= maxBytes);
+    ch.hang = false;
+    await waitFor(() => ch.stored().length === 1);
+    assert.equal(ch.stored()[0].truncated, 0);
+    assert.equal(ch.stored()[0].res_body, up.response);
+    assert.equal(await front.stop(), 0);
+  } finally { await up.close(); await ch.close(); }
+});
+
+test("INSERT-only legacy writer retries a timeout without SELECT or a disk directory", async () => {
+  const up = new FakeUpstream(), ch = new FakeClickHouse();
+  const dir = mkdtempSync(join(tmpdir(), "pag-insert-only-"));
+  const chPort = await ch.listen(), upPort = await up.listen();
+  ch.denySelect = true;
+  try {
+    await assert.rejects(startFront({ dir, chPort, upPort }), /HTTP 403/);
+    const legacy = mkdtempSync(join(tmpdir(), "pag-legacy-"));
+    const plain = await startFront({ dir: legacy, chPort, upPort, extraConfig: { spool: undefined } });
+    await request(plain.port);
+    assert.equal(await plain.stop(), 0);
+    assert.equal(existsSync(join(legacy, "spool")), false);
+    ch.hang = true;
+    const front = await startFront({ dir: legacy, chPort, upPort, spool: { enabled: false, insertTimeoutMs: 150 } });
+    await request(front.port);
+    await waitFor(() => ch.insertCalls >= 2);
+    await new Promise(r => setTimeout(r, 200));
+    ch.hang = false;
+    await waitFor(() => ch.stored().length === 2);
+    assert.equal(ch.selectCalls, 1);
+    assert.equal((await request(front.port)).status, 200);
+    assert.equal(await front.stop(), 0);
+    assert.equal(ch.stored().length, 3);
   } finally { await up.close(); await ch.close(); }
 });

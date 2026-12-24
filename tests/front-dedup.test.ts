@@ -12,7 +12,7 @@ const KEY = "L".repeat(48);
 const HOST = "pag.test:9446";
 const capturedAttachments: any[] = [];
 const capturedRequests: any[] = [];
-let failAttachments = false, failRequests = false;
+let failAttachments = false, failRequests = false, failReload = false, cachedMiss = false;
 const upstreamBodies: string[] = [];
 
 function b64(seed: number, length = 192): string {
@@ -29,8 +29,12 @@ const fake = http.createServer((req, res) => {
     if (q.startsWith("SELECT mode, generation, active_table")) {
       return res.end(JSON.stringify({ mode: "dedup", source_engine: "View", generation: 1, active_table: "pag.requests_data", source_table: "pag.requests", requests_table: "pag.requests_data", attachments_table: "pag.request_attachments", view_table: "pag.requests_dedup_view", dictionary_table: "pag.request_attachment_lookup" }) + "\n");
     }
-    if (q.startsWith("SYSTEM RELOAD DICTIONARY")) return res.end("ok");
-    if (q.startsWith("SELECT session_id, hash, length, length(data)")) {
+    if (q.startsWith("SYSTEM RELOAD DICTIONARY")) {
+      if (failReload) return res.writeHead(500).end();
+      return res.end("ok");
+    }
+    if (q.startsWith("SELECT session_id, hash, length, length(")) {
+      if (q.includes("dictGetOrDefault") && cachedMiss) return res.end("");
       const rows = capturedAttachments.map(a => JSON.stringify({ session_id: a.session_id, hash: a.hash, length: a.length, dlen: a.data.length, chash: attachmentHash(a.data) }));
       return res.end(rows.join("\n") + (rows.length ? "\n" : ""));
     }
@@ -160,4 +164,24 @@ test("dedup writes attachments before markers, keeps forwarding intact and falls
   const relatedAttachments = capturedAttachments.filter(a => a.hash === attachmentHash(image4));
   assert.equal(relatedAttachments.length, 1, "existing attachment is not inserted again on retry");
   assert.equal(restoreAttachmentBody(retried.req_body, relatedAttachments.map(a => ({ hash: a.hash, length: a.length, data: a.data }))), retryBody);
+});
+
+
+test("a stale negative dictionary entry cannot publish a marker after reload failed", async () => {
+  const session = "negative-cache";
+  const body = JSON.stringify({ model: "claude-haiku-5-5", image: b64(15) });
+  const send = async (count: number) => {
+    await post("/v1/messages", { "x-session-id": session }, body);
+    await waitFor(() => capturedRequests.filter(x => x.session_id === session).length === count);
+    return capturedRequests.filter(x => x.session_id === session).at(-1);
+  };
+  try {
+    failReload = cachedMiss = true;
+    assert.equal((await send(1)).req_body, body);
+    failReload = false;
+    assert.equal((await send(2)).req_body, body);
+    assert.equal(capturedAttachments.filter(x => x.session_id === session).length, 1);
+    cachedMiss = false;
+    assert.equal((await send(3))._req_body_dedup, 1);
+  } finally { failReload = cachedMiss = false; }
 });

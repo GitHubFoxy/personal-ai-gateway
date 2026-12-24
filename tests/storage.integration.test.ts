@@ -23,6 +23,14 @@ const RUN = `it_${suffix}`;
 
 const COLS = ["ts", "id", "kind", "method", "path", "status", "duration_ms", "ttft_ms", "client_ip", "user_agent", "session_id", "model", "stream", "upstream", "error", "truncated", "req_headers", "req_body", "res_headers", "res_body"];
 
+function fence() {
+  const reader = process.env.PAG_TEST_READER, file = process.env.PAG_TEST_READER_PASSWORD_FILE;
+  if (!reader || !file) throw new Error("integration cutover requires a separate reader");
+  return { writersFenced: true, visibilityWitness: new ClickHouseClient({
+    url: url!, user: reader, password: readFileSync(file, "utf8").trim(),
+  }) };
+}
+
 class FaultyClient extends ClickHouseClient {
   failInsert: ((table: string, rows: Record<string, unknown>[]) => boolean) | null = null;
   failQuery: ((sql: string) => boolean) | null = null;
@@ -212,12 +220,15 @@ test("switch requires verification, preserves backup, and rollback keeps post-sw
     // New source row after backfill: switch must refuse until reconciled.
     const lateSource = row(4, JSON.stringify({ image: base64(40) }), "sess-switch");
     await ch.insert(tables.source, COLS, [lateSource]);
-    await assert.rejects(mig.switch({ ch, settings }), /verification required|verify|changed/);
+    await assert.rejects(mig.switch({ ...fence(), ch, settings }), /verification required|verify|changed/);
     assert.equal(await mig.tableEngine(tables.source), "MergeTree");
     await mig.backfill({ ch, settings, batchRows: 2, lookbackMs: 0 });
     const v = await mig.verify({ ch, settings });
     assert.equal(v.ok, true, JSON.stringify(v));
-    const sw = await mig.switch({ ch, settings });
+    await assert.rejects(mig.switch({ ch, settings }), /writers-fenced/);
+    await assert.rejects(mig.switch({ ch, settings, writersFenced: true, visibilityWitness: ch }), /distinct reader/);
+    assert.equal((await mig.readControl())?.mode, "inline");
+    const sw = await mig.switch({ ...fence(), ch, settings });
     assert.equal(sw.post.ok, true);
     assert.equal(await mig.tableEngine(tables.source), "View");
     assert.equal(await mig.tableEngine(sw.backup), "MergeTree");
@@ -248,9 +259,9 @@ test("switch requires verification, preserves backup, and rollback keeps post-sw
       if (sql.startsWith(`INSERT INTO ${sw.backup}`) && copyFailures++ === 1) return true;
       return false;
     };
-    await assert.rejects(mig.rollback({ ch, settings, batchRows: 1 }), /injected query failure/);
+    await assert.rejects(mig.rollback({ ...fence(), ch, settings, batchRows: 1 }), /injected query failure/);
     ch.failQuery = null;
-    const rb = await mig.rollback({ ch, settings, batchRows: 1 });
+    const rb = await mig.rollback({ ...fence(), ch, settings, batchRows: 1 });
     assert.equal(rb.verify.ok, true, JSON.stringify(rb.verify));
     assert.equal(await mig.tableEngine(tables.source), "MergeTree");
     const activeCount = Number((await ch.query(`SELECT count() FROM ${tables.source} FORMAT TabSeparated`)).trim());
@@ -333,10 +344,10 @@ test("switch is recoverable after failure before and after atomic EXCHANGE, and 
     const hookBefore = new HookClient({ url: url!, user, password });
     hookBefore.beforeExchange = async () => { throw new Error("injected before exchange"); };
     const mBefore = new Migrator({ ch: hookBefore, settings });
-    await assert.rejects(mBefore.switch({ ch: hookBefore, settings, drainMs: 0 }), /injected before exchange/);
+    await assert.rejects(mBefore.switch({ ...fence(), ch: hookBefore, settings, drainMs: 0 }), /injected before exchange/);
     assert.equal(await mig.tableEngine(tables.source), "MergeTree");
     assert.equal((await mig.readControl())?.mode, "inline");
-    await assert.rejects(mig.switch({ ch, settings, drainMs: 0 }), /verification required|verified/);
+    await assert.rejects(mig.switch({ ...fence(), ch, settings, drainMs: 0 }), /verification required|verified/);
     // Verify again, then inject a late write after EXCHANGE but before finalization.
     assert.equal((await mig.verify({ ch, settings })).ok, true);
     const late = row(3, JSON.stringify({ image: base64(73), late: "after" }), "sess-switch");
@@ -347,11 +358,11 @@ test("switch is recoverable after failure before and after atomic EXCHANGE, and 
       throw new Error("injected after exchange");
     };
     const mAfter = new Migrator({ ch: hookAfter, settings });
-    await assert.rejects(mAfter.switch({ ch: hookAfter, settings, drainMs: 0 }), /injected after exchange/);
+    await assert.rejects(mAfter.switch({ ...fence(), ch: hookAfter, settings, drainMs: 0 }), /injected after exchange/);
     assert.equal(await mig.tableEngine(tables.source), "View");
     assert.equal(await mig.tableEngine(tables.view), "MergeTree");
     // Retry completes post-exchange reconciliation and full verification.
-    const sw = await mig.switch({ ch, settings, drainMs: 0 });
+    const sw = await mig.switch({ ...fence(), ch, settings, drainMs: 0 });
     assert.equal(sw.post.ok, true);
     const cnt = Number((await ch.query(`SELECT count() FROM ${tables.source} FORMAT TabSeparated`)).trim());
     assert.equal(cnt, 3);
@@ -373,10 +384,10 @@ test("rollback is recoverable after atomic EXCHANGE and preserves post-switch re
     await mig.backfill({ ch, settings, batchRows: 1, lookbackMs: 0 });
     assert.equal((await mig.verify({ ch, settings })).ok, true);
     ch.failInsert = (table, rows) => table === settings.controlTable && rows[0].mode === "dedup";
-    await assert.rejects(mig.switch({ ch, settings, drainMs: 0 }), /injected insert failure/);
+    await assert.rejects(mig.switch({ ...fence(), ch, settings, drainMs: 0 }), /injected insert failure/);
     assert.equal((await mig.readControl())?.mode, "switching");
     ch.failInsert = null;
-    const sw = await mig.switch({ ch, settings, drainMs: 0 });
+    const sw = await mig.switch({ ...fence(), ch, settings, drainMs: 0 });
     assert.equal(sw.post.ok, true);
     const generation = (await mig.readControl())!.generation;
     const guarded = writerInsert(mig.names, tables.requests, generation, true);
@@ -389,21 +400,21 @@ test("rollback is recoverable after atomic EXCHANGE and preserves post-switch re
     const hookAfter = new HookClient({ url: url!, user, password });
     hookAfter.beforeExchange = async () => { throw new Error("injected before rollback exchange"); };
     const before = new Migrator({ ch: hookAfter, settings });
-    await assert.rejects(before.rollback({ ch: hookAfter, settings, drainMs: 0 }), /injected before rollback exchange/);
+    await assert.rejects(before.rollback({ ...fence(), ch: hookAfter, settings, drainMs: 0 }), /injected before rollback exchange/);
     assert.equal(await mig.tableEngine(tables.source), "View");
     assert.equal((await mig.readControl())?.mode, "switching");
     hookAfter.beforeExchange = undefined;
     hookAfter.afterExchange = async () => { throw new Error("injected after rollback exchange"); };
     const mAfter = new Migrator({ ch: hookAfter, settings });
-    await assert.rejects(mAfter.rollback({ ch: hookAfter, settings, batchRows: 1, drainMs: 0 }), /injected after rollback exchange/);
+    await assert.rejects(mAfter.rollback({ ...fence(), ch: hookAfter, settings, batchRows: 1, drainMs: 0 }), /injected after rollback exchange/);
     assert.equal(await mig.tableEngine(tables.source), "MergeTree");
     assert.equal(await mig.tableEngine(tables.view), "View");
     assert.equal((await mig.getState())?.phase, "rolling_back");
     ch.failInsert = (table, rows) => table === settings.controlTable && rows[0].mode === "inline";
-    await assert.rejects(mig.rollback({ ch, settings, batchRows: 1, drainMs: 0 }), /injected insert failure/);
+    await assert.rejects(mig.rollback({ ...fence(), ch, settings, batchRows: 1, drainMs: 0 }), /injected insert failure/);
     assert.equal((await mig.readControl())?.mode, "switching");
     ch.failInsert = null;
-    const rb = await mig.rollback({ ch, settings, batchRows: 1, drainMs: 0 });
+    const rb = await mig.rollback({ ...fence(), ch, settings, batchRows: 1, drainMs: 0 });
     assert.equal(rb.verify.ok, true, JSON.stringify(rb.verify));
     const cnt = Number((await ch.query(`SELECT count() FROM ${tables.source} FORMAT TabSeparated`)).trim());
     assert.equal(cnt, 2);
@@ -437,7 +448,7 @@ test("arbitrary String bytes including 0xff survive backfill, view, switch and r
     await mig.backfill({ ch, settings, batchRows: 1, lookbackMs: 0 });
     const v = await mig.verify({ ch, settings });
     assert.equal(v.ok, true, JSON.stringify(v));
-    const sw = await mig.switch({ ch, settings, drainMs: 0 });
+    const sw = await mig.switch({ ...fence(), ch, settings, drainMs: 0 });
     assert.equal(sw.post.ok, true);
     const hexExpected = (s: string) => Buffer.from(s, "latin1").toString("hex").toLowerCase();
     for (const r of [r1, r2]) {
@@ -455,7 +466,7 @@ test("arbitrary String bytes including 0xff survive backfill, view, switch and r
     await ch.insertTSV(tables.attachments, ["session_id", "hash", "length", "data"], enc.attachments.map(a => ({ session_id: "sess-post", hash: a.hash, length: a.length, data: a.data })));
     const postRow = { ...row(3, enc.encoded, "sess-post"), id: "00000000-0000-4000-8000-000000000333", _req_body_dedup: 1, req_headers: headersBinary, res_body: resBinary };
     await ch.insertTSV(tables.requests, [...COLS, "_req_body_dedup"], [postRow]);
-    const rb = await mig.rollback({ ch, settings, batchRows: 1, drainMs: 0 });
+    const rb = await mig.rollback({ ...fence(), ch, settings, batchRows: 1, drainMs: 0 });
     assert.equal(rb.verify.ok, true, JSON.stringify(rb.verify));
     const gotPost = await ch.query(`SELECT hex(req_headers), hex(res_body), hex(req_body) FROM ${tables.source} WHERE id = toUUID('${String(postRow.id)}') FORMAT TabSeparatedRaw`);
     const [hp, hr, hb] = gotPost.replace(/\n$/, "").split("\t").map(x => x.toLowerCase());

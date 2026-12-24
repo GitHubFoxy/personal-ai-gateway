@@ -61,3 +61,21 @@ test("migration state rejects invalid Int64 timestamps explicitly", async () => 
   const mig = new Migrator({ ch: new StubClient({ url: "http://127.0.0.1:1", user: "u", password: "p" }) });
   await assert.rejects(mig.getState(), /invalid last_ms/);
 });
+
+test("preflight rejects incomplete visibility even if privilege checks return success", async () => {
+  class BlindClient extends ClickHouseClient {
+    override async query(sql: string) {
+      if (sql.startsWith("CHECK GRANT")) return "1\n";
+      if (sql.includes("FROM system.processes")) return "0\n";
+      throw new Error("unexpected SQL");
+    }
+  }
+  class Reader extends ClickHouseClient {
+    override async query() { return "0\n"; }
+  }
+  const cfg = { url: "http://127.0.0.1:1", user: "migration", password: "" };
+  const ch = new BlindClient(cfg);
+  const witness = new Reader({ ...cfg, user: "reader" });
+  await assert.rejects(new Migrator({ ch }).preflight({ ch, writersFenced: true, visibilityWitness: witness }),
+    /cross-user process visibility/);
+});

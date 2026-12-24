@@ -44,4 +44,4 @@ Each client has its own key in `~/pag/cpa/secrets/` (`pag-claude.key`, `pag-code
 - Gemini CLI: `GOOGLE_GEMINI_BASE_URL=https://omarchy.tail089ef.ts.net:9446`, `GEMINI_API_KEY=<pag-gemini.key>`, auth type `gemini-api-key`.
 - Codex: a model provider with `base_url = "https://omarchy.tail089ef.ts.net:9446/v1"`, `wire_api = "responses"`, key from `pag-codex.key`.
 
-Known limits: rows are queued in memory and flushed every 2 s, so a crash can lose the last few seconds; stored bodies are capped at 32 MB each.
+Rows default to an in-memory queue flushed every 2 s. A crash can lose pending captures and an ambiguous retry can duplicate them. Stored bodies are capped at 32 MiB each. See [durable replay and admission limits](docs/session-attachments.md#durability-and-writer-safety) before enabling the disk spool.

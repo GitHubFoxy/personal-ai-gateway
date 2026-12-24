@@ -94,7 +94,9 @@
     "lockTable": "pag.request_migration_lock"
   },
   "spool": {
-    "maxBytes": 67108864,
+    "enabled": false,
+    "maxBytes": 1073741824,
+    "responseCaptureBytes": 33554432,
     "maxEntries": 10000,
     "insertTimeoutMs": 30000,
     "shutdownTimeoutMs": 30000,

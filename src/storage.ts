@@ -186,8 +186,9 @@ export function restoreRequestBodySql(alias = "u"): string {
   return `if(${alias}.${DEDUP_COLUMN} = 0, ${alias}.req_body,
       if(${invalid},
          cast(throwIf(${alias}.${DEDUP_COLUMN} != 0 AND ${invalid}, 'missing attachment or corrupt attachment') AS String),
-         arrayStringConcat(arrayMap((i, p) -> if(i % 2 = 1, p, ${alias}.markers[intDiv(i, 2)]),
-             arrayEnumerate(${alias}.parts), ${alias}.parts), '')
+         arrayStringConcat(arrayMap((p, m) -> concat(p, m),
+             arrayFilter((p, i) -> i % 2 = 1, ${alias}.parts, arrayEnumerate(${alias}.parts)),
+             arrayPushBack(${alias}.markers, '')), '')
       ))`;
 }
 
@@ -215,7 +216,7 @@ FROM (
     FROM (
         SELECT p.*,
             if(p.${DEDUP_COLUMN} = 0, CAST([], 'Array(String)'),
-               arrayMap(idx -> p.parts[idx], arrayFilter(i -> i % 2 = 0, arrayEnumerate(p.parts)))) AS tokens
+               arrayFilter((part, i) -> i % 2 = 0, p.parts, arrayEnumerate(p.parts))) AS tokens
         FROM (
             SELECT r.*, splitByChar(char(0), if(r.${DEDUP_COLUMN} = 1, r.req_body, '')) AS parts
             FROM ${requestsTable} AS r FINAL

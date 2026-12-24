@@ -208,6 +208,8 @@ export type MigrationOptions = {
   batchRows?: number;
   lookbackMs?: number;
   drainMs?: number;
+  writersFenced?: boolean;
+  visibilityWitness?: ClickHouseClient;
   insertChunkBytes?: number;
   log?: (line: string) => void;
 };
@@ -686,6 +688,32 @@ ORDER BY ts, id LIMIT ${batchRows} SETTINGS ${settings} FORMAT TabSeparated`;
     }
   }
 
+  // No database query can prevent a new, uncooperative writer from starting.
+  // An operator fence is mandatory in addition to the generation check.
+  async preflight(opts: MigrationOptions): Promise<void> {
+    if (opts.writersFenced !== true) throw new Error("stop and fence external writers; --writers-fenced is required");
+    const witness = opts.visibilityWitness;
+    if (!witness || witness.cfg.user === this.ch.cfg.user) throw new Error("a distinct reader is required to verify process visibility");
+    for (const table of ["processes", "asynchronous_inserts"]) {
+      if ((await this.ch.query(`CHECK GRANT SELECT ON system.${table}`, 5000)).trim() !== "1") {
+        throw new Error("insufficient migration process visibility");
+      }
+    }
+    const token = "pag_probe_" + randomUUID().replaceAll("-", "");
+    // A grant alone does not demonstrate cross-user visibility on every installation.
+    let finished = false, visible = false;
+    const probe = witness.query(`SELECT sleep(0.6) AS ${token}`, 5000)
+      .then(() => true, () => false).finally(() => { finished = true; });
+    while (!finished) {
+      const n = await this.ch.query(`SELECT count() FROM system.processes
+        WHERE user != currentUser() AND position(query, '${token}') > 0 FORMAT TSV`, 5000);
+      if (n.trim() === "1") { visible = true; break; }
+      await sleep(30);
+    }
+    if (!await probe || !visible) throw new Error("cannot verify cross-user process visibility");
+    await this.drainWriters({ ...opts, drainMs: 0 });
+  }
+
   private async drainWriters(opts: MigrationOptions): Promise<void> {
     const delay = opts.drainMs ?? 2000;
     if (delay > 0) await sleep(delay);
@@ -693,8 +721,14 @@ ORDER BY ts, id LIMIT ${batchRows} SETTINGS ${settings} FORMAT TabSeparated`;
     // registered when the control row changed could have observed the old mode.
     const deadline = Date.now() + 60_000;
     while (true) {
-      const n = await this.ch.query(`SELECT count() FROM system.processes
-        WHERE startsWith(query_id, 'pag-write-${this.names.source}-') FORMAT TSV`, 5000);
+      const db = dbOf(this.names.source);
+      const n = await this.ch.query(`SELECT
+        (SELECT count() FROM system.processes
+          WHERE startsWith(query_id, 'pag-write-${this.names.source}-')
+             OR (query_kind IN ('Insert','AsyncInsertFlush')
+                 AND (current_database = '${db}' OR positionCaseInsensitive(query, '${db}') > 0)))
+        + (SELECT count() FROM system.asynchronous_inserts WHERE database = '${db}')
+        FORMAT TSV`, 5000);
       if (n.trim() === "0") return;
       if (Date.now() >= deadline) throw new Error("active writers did not drain");
       await sleep(100);
@@ -703,6 +737,7 @@ ORDER BY ts, id LIMIT ${batchRows} SETTINGS ${settings} FORMAT TabSeparated`;
 
   async switch(opts: MigrationOptions): Promise<{ backup: string; verify: VerifyStats; post: VerifyStats }> {
     await this.requireAtomic();
+    await this.preflight(opts);
     const release = await this.acquireLock();
     try {
       const state = await this.getState();
@@ -740,6 +775,7 @@ ORDER BY ts, id LIMIT ${batchRows} SETTINGS ${settings} FORMAT TabSeparated`;
             action: "switch", backup: this.names.view, source: this.names.source, base: this.names.requests,
             attachments: this.names.attachments, view: this.names.view, generation: nextGen, verify: stats,
           }));
+          await this.drainWriters({ ...opts, drainMs: 0 });
           await this.ch.query(`EXCHANGE TABLES ${this.names.source} AND ${this.names.view}`);
           this.log(opts, `exchanged ${this.names.source} <-> ${this.names.view}`);
         } catch (e) {
@@ -828,6 +864,7 @@ WHERE (ts, id) IN (${tuples}) ORDER BY ts, id LIMIT ${keys.length} SETTINGS max_
 
   async rollback(opts: MigrationOptions): Promise<{ copied: number; backup: string; archiveView: string; verify: VerifyStats }> {
     await this.requireAtomic();
+    await this.preflight(opts);
     const release = await this.acquireLock();
     try {
       const state = await this.getState();
@@ -872,6 +909,7 @@ WHERE (ts, id) IN (${tuples}) ORDER BY ts, id LIMIT ${keys.length} SETTINGS max_
             source: this.names.source, base: this.names.requests, attachments: this.names.attachments,
             generation: nextGen, verify: stats, preCopied: copied,
           }));
+          await this.drainWriters({ ...opts, drainMs: 0 });
           await this.ch.query(`EXCHANGE TABLES ${this.names.source} AND ${this.names.view}`);
           this.log(opts, `exchanged ${this.names.source} <-> ${this.names.view}`);
         } catch (e) {

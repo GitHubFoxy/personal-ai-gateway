@@ -7,20 +7,21 @@ type FrontConfig = {
   clickhouse: { url: string; user: string; passFile: string; readUser?: string; readPassFile?: string; timeoutMs?: number };
   attachments?: AttachmentSettings;
 };
-type Args = { cmd: string; config: string; apply: boolean; expectUrl: string; batch?: number; lookback?: number; drainMs?: number };
+type Args = { cmd: string; config: string; apply: boolean; writersFenced: boolean; expectUrl: string; batch?: number; lookback?: number; drainMs?: number };
 
 function usage(): never {
-  console.error("usage: node src/migrate.ts <prepare|backfill|verify|switch|rollback|status> --config <file> [--apply --expect-url <url>] [--batch N] [--lookback-ms N]");
+  console.error("usage: node src/migrate.ts <prepare|backfill|verify|preflight|switch|rollback|status> --config <file> [--apply --expect-url <url>] [--writers-fenced] [--batch N] [--lookback-ms N]");
   process.exit(2);
 }
 
 function parseArgs(argv: string[]): Args {
   const [cmd, ...rest] = argv;
   if (!cmd) usage();
-  let config = "", apply = false, expectUrl = "", batch: number | undefined, lookback: number | undefined, drainMs: number | undefined;
+  let config = "", apply = false, writersFenced = false, expectUrl = "", batch: number | undefined, lookback: number | undefined, drainMs: number | undefined;
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
     if (a === "--config") config = rest[++i] ?? "";
+    else if (a === "--writers-fenced") writersFenced = true;
     else if (a === "--apply") apply = true;
     else if (a === "--expect-url") expectUrl = rest[++i] ?? "";
     else if (a === "--batch") batch = Number(rest[++i]);
@@ -32,7 +33,7 @@ function parseArgs(argv: string[]): Args {
   if (batch !== undefined && (!Number.isInteger(batch) || batch < 1 || batch > 1000)) usage();
   if (lookback !== undefined && (!Number.isFinite(lookback) || lookback < 0)) usage();
   if (drainMs !== undefined && (!Number.isFinite(drainMs) || drainMs < 0)) usage();
-  return { cmd, config, apply, expectUrl, batch, lookback, drainMs };
+  return { cmd, config, apply, writersFenced, expectUrl, batch, lookback, drainMs };
 }
 
 function normUrl(u: string): string {
@@ -51,12 +52,19 @@ async function main(): Promise<void> {
   if (mutating && (!args.apply || !args.expectUrl || normUrl(args.expectUrl) !== normUrl(url))) {
     throw new Error("mutating commands require --apply and --expect-url matching clickhouse.url");
   }
-  if (args.cmd !== "prepare" && args.cmd !== "backfill" && args.cmd !== "verify" && args.cmd !== "switch" && args.cmd !== "rollback" && args.cmd !== "status") usage();
+  if (args.cmd !== "prepare" && args.cmd !== "backfill" && args.cmd !== "verify" && args.cmd !== "switch" && args.cmd !== "rollback" && args.cmd !== "preflight" && args.cmd !== "status") usage();
   // Check target responds before any write.
   const identity = await ch.query("SELECT currentDatabase(), version() FORMAT TabSeparated");
   console.error(`target ${url}: ${identity.trim()}`);
-  const opts = { ch, settings, batchRows: args.batch, lookbackMs: args.lookback, drainMs: args.drainMs, log: (s: string) => console.error(s) };
-  if (args.cmd === "prepare") {
+  const needsFence = ["switch", "rollback", "preflight"].includes(args.cmd);
+  const visibilityWitness = needsFence && cfg.clickhouse.readUser && cfg.clickhouse.readPassFile
+    ? new ClickHouseClient({ url, user: cfg.clickhouse.readUser, password: readFileSync(cfg.clickhouse.readPassFile, "utf8").trim() })
+    : undefined;
+  const opts = { ch, settings, visibilityWitness, writersFenced: args.writersFenced, batchRows: args.batch, lookbackMs: args.lookback, drainMs: args.drainMs, log: (s: string) => console.error(s) };
+  if (args.cmd === "preflight") {
+    await migrator.preflight(opts);
+    console.log(JSON.stringify({ ok: true, command: "preflight" }));
+  } else if (args.cmd === "prepare") {
     await migrator.prepare(opts);
     console.log(JSON.stringify({ ok: true, command: "prepare", names: migrator.names }));
   } else if (args.cmd === "backfill") {

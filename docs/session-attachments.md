@@ -15,40 +15,54 @@ unchanged when the feature is not configured.
 
 ## Durability and writer safety
 
-`pag-front` writes every pending row to a private per-row spool file before it
-enters the in-memory queue. Files are created with mode `0600` under a `0700`
-directory. The writer syncs each file, renames it atomically, then syncs the directory. A successful ClickHouse insert
-removes the files; an insert failure or timeout leaves them in place and retries
-without dropping the oldest entries. On startup all pending spool files are
-replayed. Use one writer per spool directory. Files contain sensitive bodies.
-Keep this directory outside source control and use a local filesystem with durable rename.
+Without a `spool` block, or with `spool.enabled: false`, pending captures
+stay in memory. An inline writer without an `attachments` block only needs
+INSERT. A timeout is retried without an id lookup. A lost ACK can therefore
+produce duplicates and a crash can lose queued captures in this mode.
 
-- `spool.dir` defaults to `<config directory>/spool`; set it to a private path.
-- `spool.maxBytes` (64 MiB) and `spool.maxEntries` (10,000) control admission.
-  The byte threshold includes the request estimate and pending files. Responses
-  and escaping can take already admitted requests over this threshold. Reserve
-  disk headroom for in-flight requests. Only file metadata stays in the queue.
-  Flushes load up to 128 entries or 8 MiB at a time, plus space for one oversized row.
-  When full, new POSTs receive HTTP 503 backpressure before they are
-  forwarded instead of silently dropping accepted rows.
-- `spool.insertTimeoutMs` (30 s), `spool.shutdownTimeoutMs` (30 s),
-  `spool.backpressureTimeoutMs` (10 s), and `spool.flushIntervalMs` (2 s)
-  bound waits.
-- On SIGTERM/SIGINT the server stops accepting connections, waits for active
-  requests and in-flight inserts, then drains all queued batches. It exits 0
-  only after the spool is empty; otherwise it exits nonzero and leaves the
-  spool files for recovery on the next start.
-- A retry or recovered batch first checks existing request `id`s in ClickHouse
-  and skips rows that are already stored, so a lost ACK after a successful
-  insert does not duplicate rows. Attachment retries validate the stored
-  `length(data)` and `SHA256(data)` equal to the content-addressed key; a
-  missing or corrupted row is reinserted before any request row references it.
+To enable durable replay, set `spool.enabled: true`. For compatibility with
+existing spool configurations, a present block without `enabled` also enables
+it. Before listening the writer tests SELECT on the id column of its target.
+Provision this narrow permission separately. Reuse one private directory per
+writer across restarts. Drain pending files before disabling replay. The
+default directory is `spool` beside the config file. Keep it outside Git.
+Files contain sensitive request and response data.
 
-Durability starts when a completed capture is synced. A process kill during
-an upstream request, exhausted disk space, or a filesystem failure can prevent
-capture. Monitor free space and nonzero exits. Retry probes and inserts use a
-shared ClickHouse HTTP session per source with synchronous inserts. This
-serializes retries with a previous timed-out query on the same server and user.
+A durable capture uses an exclusive 0600 temporary file in a 0700 directory.
+The writer syncs the file, renames it and syncs the directory. A retry or
+recovered entry first checks for a committed id. All writer requests use the
+same HTTP session on one ClickHouse server with synchronous inserts. Never
+share a spool directory between processes.
+
+- The queue reserves bytes and one entry before forwarding a POST. Limits
+  default to 1 GiB and 10,000 entries. The byte limit covers serialized file
+  contents, including escaping, and RAM fallback entries. It excludes filesystem
+  overhead and transient buffers. Reservations use up to six bytes per captured
+  input byte plus metadata. A chunked request reserves the full request allowance.
+  The actual serialized request must fit alongside the response reserve.
+  A POST that cannot be accommodated receives 503 before forwarding.
+- The response capture ceiling defaults to 32 MiB. For small queues without
+  an explicit `responseCaptureBytes`, it is reduced at startup to at most
+  one twelfth of the bytes remaining after 256 KiB for metadata. A warning
+  reports a reduced ceiling. Choose `maxBytes` to fit at least six times the
+  configured response ceiling plus 256 KiB and the serialized request, multiplied
+  by desired concurrency, plus backlog capacity. Too little space prevents
+  admission. Capture limits set `truncated` and never shorten the forwarded stream.
+- On a storage failure, the writer pauses new POSTs and reports 503 on health
+  checks. Accepted captures use their reserved space in RAM. The writer retries
+  disk publication and direct database delivery. Failed deletions are retried
+  separately from inserts. Restore the original directory and permissions.
+  A new directory at the same path will not be treated as the original.
+  Loss is possible if both destinations fail and the process dies before repair.
+- `insertTimeoutMs` and `shutdownTimeoutMs` default to 30 s,
+  `backpressureTimeoutMs` to 10 s and `flushIntervalMs` to 2 s.
+  Flushes load up to 128 entries or 8 MiB at a time, allowing one larger entry.
+- On SIGTERM/SIGINT, normal streams may finish. The writer reserves the last
+  quarter of the deadline (up to one second) for final delivery. It snapshots
+  open captures exactly once before forcing a close. A complete Responses SSE
+  event keeps its response status. An interrupted stream is flagged as truncated.
+  Forced closure or undelivered captures cause a nonzero exit. SIGKILL before the
+  capture is synced cannot be recovered.
 
 ## What gets deduplicated
 
@@ -148,10 +162,29 @@ version with `FINAL`. Its cell limit (default 4096) limits key count, not bytes.
 Size it for payloads and available memory. Entries expire after the configured
 lifetime (default 300 seconds). A reload clears cached misses after inserts.
 A writer that cannot refresh the dictionary falls back to inline bodies for
-that batch. After manual repairs reload the dictionary before validating reads.
+that batch. Before publishing markers it verifies that the dictionary resolves
+every reference with the expected length and SHA-256, including when all
+attachments already exist. A failed probe (including a missing dictGet grant)
+keeps the original request inline. Reload after manual repairs.
 
-For expensive scans set per-query limits, for example
-`SETTINGS max_threads=1, max_block_size=4, max_memory_usage=900000000, max_execution_time=120`.
+For large bodies pass these settings on the individual query or client session.
+They keep the existing SQL shape and require no extra table permissions.
+External sorting uses temporary disk space.
+
+```sql
+SETTINGS max_execution_time=60, max_memory_usage=900000000,
+         max_threads=2, max_final_threads=1, max_block_size=1,
+         preferred_block_size_bytes=65536,
+         max_bytes_before_external_sort=8000000,
+         max_bytes_before_remerge_sort=1000000
+```
+
+The view pairs literal fragments with resolved payloads in parallel arrays.
+This avoids copying an entire array of payloads for every marker. It still
+validates each marker. On ClickHouse 26.10, enabling analyzer_inline_views
+did not push filters through the sealed DEFINER view. Budget for a full scan
+even for one page. Query limits apply per execution and do not guarantee
+completion on a loaded server.
 An unfiltered text search may still time out. Narrow the time range first.
 For a long session filter by session id before using `argMax(req_body, ts)`.
 The log list reads metadata only. For body pages, select a bounded set of keys
@@ -167,7 +200,7 @@ WHERE (ts, id) IN (
     ORDER BY ts DESC, id DESC LIMIT 16
 )
 ORDER BY ts DESC, id DESC
-SETTINGS max_threads=1, max_block_size=4, max_memory_usage=900000000
+SETTINGS max_threads=2, max_final_threads=1, max_block_size=1, max_memory_usage=900000000, max_execution_time=60
 ```
 
 With a sealed view this avoids sorting all bodies but may still scan them. A result LIMIT alone does
@@ -185,16 +218,39 @@ the owner has exited, check for unfinished server queries and inspect the
 actual layout and phase before dropping only that lock table and retrying.
 A timeout is insufficient evidence of an abandoned lock. Use the same names
 for every invocation. The migration account needs visibility of all writer
-queries in `system.processes`. Stop legacy and external writers before cutover.
+queries in `system.processes` and the pending queue in `system.asynchronous_inserts`.
 Use a single ClickHouse server and synchronous inserts throughout.
+
+### Required writer fence
+
+Before either switch or rollback, including a retry, follow these steps.
+
+1. Stop and drain legacy writers, external importers and scheduled jobs. Prevent
+   restarts and block their write access at the access-control or network layer.
+   Include every entry point to the source, helper, base and attachment tables.
+   Keep the migration account available. Do not rely on a quiet period.
+2. Confirm that old credentials cannot submit inserts, and that delayed writes,
+   buffers and asynchronous batches have drained. Keep the fence in force until
+   post-verification and control publication finish. A crash does not release it.
+3. Set `clickhouse.readUser` and `readPassFile` to a separate existing reader
+   on the same server. Run preflight. It tests system-table access and checks
+   that a short SELECT under the reader is visible to the migrator. It checks
+   active and queued inserts, including untagged ones. No grants are issued.
+4. Only after these steps use `--writers-fenced` for the intended operation.
+   The flag attests to the external block. The command repeats preflight and
+   checks active inserts around EXCHANGE. Neither polling nor a generation
+   check can stop an arbitrary external writer from starting a future insert.
+5. Resume writers one at a time with the verified configuration and generation.
+   Never restore write access to the archived table or an obsolete writer.
 
 ```sh
 node src/migrate.ts status   --config /path/to/front/config.json
 node src/migrate.ts prepare  --config /path/to/front/config.json --apply --expect-url http://127.0.0.1:8123
 node src/migrate.ts backfill --config /path/to/front/config.json --apply --expect-url http://127.0.0.1:8123
 node src/migrate.ts verify   --config /path/to/front/config.json --apply --expect-url http://127.0.0.1:8123
-node src/migrate.ts switch   --config /path/to/front/config.json --apply --expect-url http://127.0.0.1:8123 --drain-ms 2000
-node src/migrate.ts rollback --config /path/to/front/config.json --apply --expect-url http://127.0.0.1:8123 --drain-ms 2000
+node src/migrate.ts preflight --writers-fenced --config /path/to/front/config.json
+node src/migrate.ts switch   --writers-fenced --config /path/to/front/config.json --apply --expect-url http://127.0.0.1:8123 --drain-ms 2000
+node src/migrate.ts rollback --writers-fenced --config /path/to/front/config.json --apply --expect-url http://127.0.0.1:8123 --drain-ms 2000
 ```
 
 ### Prepare and backfill
@@ -240,15 +296,11 @@ control/state idempotently. It never reports `switched` before full
 verification. The old table is preserved as `attachments.viewTable`
 (`pag.requests_dedup_view` by default).
 
-The frontend checks control at startup and before each insert: mode and active
-table must match its configuration, and the generation must not change. It
-refuses to write to an inactive schema. The legacy inline frontend does not
-check control unless an `attachments` block is configured; stop it (or drain
-its spool) before the final switch, then set `attachments.deduplicate: true`
-and restart `pag-front` with the same private spool directory. Pending
-spool rows are replayed through the new active schema. If the old frontend
-receives a request during the exchange, inserts into the view fail and remain
-in its spool; restart with the new config replays them.
+A configured frontend checks control at startup and inside each controlled
+insert. Mode, table mapping and generation must match. A legacy frontend
+without an `attachments` block has no generation check and must stay fenced.
+After switch, set `attachments.deduplicate: true` and restart the controlled
+writer with its original spool directory to replay any pending rows.
 
 ### Rollback
 
@@ -297,7 +349,9 @@ check control, stop it before switching.
 },
 "spool": {
   "dir": "/private/path/pag-front-spool",
-  "maxBytes": 67108864,
+  "enabled": true,
+  "maxBytes": 1073741824,
+  "responseCaptureBytes": 33554432,
   "maxEntries": 10000,
   "insertTimeoutMs": 30000,
   "shutdownTimeoutMs": 30000,
@@ -329,13 +383,15 @@ PAG_TEST_CH_URL="http://127.0.0.1:${ISOLATED_HTTP_PORT}" \
 PAG_TEST_CH_USER=test_migrator \
 PAG_TEST_CH_PASSWORD_FILE=/path/to/private/test.pass \
 PAG_TEST_CH_DATABASE=pag_integration \
+PAG_TEST_READER=test_reader \
+PAG_TEST_READER_PASSWORD_FILE=/path/to/private/reader.pass \
 npm run test:integration
 ```
 
 For pre-provisioned grants choose a fresh eight-character lowercase hex
 `PAG_TEST_RUN`. For each fixture name in the suite, grant the collection user
 SELECT on the exact `it_<run>_<fixture>_attachments` table in the test database.
-Set `PAG_TEST_COLLECTION` to that named collection. To test isolation set
+Set `PAG_TEST_COLLECTION` to that named collection. For the cutover visibility check and isolation tests set
 `PAG_TEST_READER` and `PAG_TEST_READER_PASSWORD_FILE` for a separate account
 with SELECT only on `it_<run>_switch_requests`. No database-wide grants are needed.
 

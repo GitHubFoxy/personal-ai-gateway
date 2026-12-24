@@ -19,8 +19,10 @@ import { Spool, type SpoolEntry, type SpoolRow } from "./spool.ts";
 
 type Route = { name: string; protocol: "systemone" | "openai"; url: string; keyFile: string; model: string; omitModel?: boolean; enabled?: boolean };
 type SpoolConfig = {
+  enabled?: boolean;
   dir?: string;
   maxBytes?: number;
+  responseCaptureBytes?: number;
   maxEntries?: number;
   insertTimeoutMs?: number;
   shutdownTimeoutMs?: number;
@@ -70,10 +72,11 @@ if (attachmentCfg && attachNames) {
   if (attachmentCfg.maxAttachments !== undefined && (!Number.isInteger(attachmentCfg.maxAttachments) || attachmentCfg.maxAttachments < 1)) throw new Error("attachments.maxAttachments must be a positive integer");
   if (attachmentCfg.maxMarkers !== undefined && (!Number.isInteger(attachmentCfg.maxMarkers) || attachmentCfg.maxMarkers < 1)) throw new Error("attachments.maxMarkers must be a positive integer");
 }
+const durable = cfg.spool !== undefined && cfg.spool.enabled !== false;
 const spoolCfg = cfg.spool ?? {};
 const spool = new Spool({
-  dir: resolve(spoolCfg.dir ?? resolve(dirname(configPath), "spool")),
-  maxBytes: spoolCfg.maxBytes ?? 64 * 1024 * 1024,
+  dir: durable ? resolve(spoolCfg.dir ?? resolve(dirname(configPath), "spool")) : undefined,
+  maxBytes: spoolCfg.maxBytes ?? 1024 * 1024 * 1024,
   maxEntries: spoolCfg.maxEntries ?? 10_000,
 });
 const INSERT_TIMEOUT_MS = spoolCfg.insertTimeoutMs ?? 30_000;
@@ -107,6 +110,19 @@ const adminCtx = {
 const routes = cfg.decisions.routes.filter(r => r.enabled !== false).map(r => ({ ...r, key: secret(r.keyFile) }));
 const upstream = new URL(cfg.upstream);
 const BODY_CAP = 32 * 1024 * 1024; // stored per body; forwarding is never truncated
+
+// A deliberately small spool must still be able to admit normal requests.
+// Fix the cap once, never change it in response to concurrent traffic.
+const defaultResponseCap = Math.max(1, Math.min(BODY_CAP, Math.floor((spool.maxBytes - 256 * 1024) / 12)));
+const RESPONSE_CAP = spoolCfg.responseCaptureBytes ?? defaultResponseCap;
+if (!Number.isSafeInteger(RESPONSE_CAP) || RESPONSE_CAP < 1 || RESPONSE_CAP > BODY_CAP) {
+  throw new Error("invalid spool.responseCaptureBytes");
+}
+// Covers status/timing fields, bounded response headers (including double JSON
+// escaping) and diagnostics. The full request is measured after routing.
+const RESPONSE_RESERVE = RESPONSE_CAP * 6 + 256 * 1024;
+if (RESPONSE_CAP < BODY_CAP) console.warn(`response capture limited to ${RESPONSE_CAP} bytes by spool configuration`);
+if (RESPONSE_RESERVE >= spool.maxBytes) console.error("spool too small for admission; POSTs will be refused");
 
 type Row = SpoolRow;
 const queue: SpoolEntry[] = [...spool.entries];
@@ -231,12 +247,14 @@ function attachmentStorageKey(session: string, hash: string, length: number): st
   return `${session}\0${hash}:${length}`;
 }
 
-async function lookupValidAttachments(table: string, attachments: Map<string, { session_id: string; hash: string; length: number; data: string }>): Promise<Set<string>> {
+async function lookupValidAttachments(table: string, attachments: Map<string, { session_id: string; hash: string; length: number; data: string }>, dictionary?: string): Promise<Set<string>> {
   const valid = new Set<string>();
   if (!attachments.size) return valid;
   const hashes = [...new Set([...attachments.values()].map(a => a.hash))];
   if (hashes.length > 500) throw new Error("attachment lookup batch too large");
-  const sql = `SELECT session_id, hash, length, length(data) AS dlen, lower(hex(SHA256(data))) AS chash FROM ${table} FINAL WHERE hash IN (${hashes.map(sqlStr).join(",")}) FORMAT JSONEachRow`;
+  const data = dictionary ? `dictGetOrDefault('${dictionary}', 'data', (session_id, hash, length), '')` : "data";
+  const sql = `SELECT session_id, hash, length, length(${data}) AS dlen, lower(hex(SHA256(${data}))) AS chash
+    FROM ${table} FINAL WHERE hash IN (${hashes.map(sqlStr).join(",")}) FORMAT JSONEachRow`;
   const text = await queryText(sql);
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
@@ -258,6 +276,7 @@ function chunkById(entries: { entry: SpoolEntry; row: Row }[], maxIds = 256): { 
 }
 
 async function filterExistingRequests(table: string, prepared: { entry: SpoolEntry; row: Row }[]): Promise<{ entry: SpoolEntry; row: Row }[]> {
+  if (!durable) return prepared;
   const checked = prepared.filter(p => p.entry.needsCheck);
   if (!checked.length) return prepared;
   const existing = new Set<string>();
@@ -328,9 +347,12 @@ async function handleEntries(entries: SpoolEntry[]): Promise<HandleResult> {
       const missing = [...attachments.entries()].filter(([key]) => !valid.has(key)).map(([, row]) => row);
       for (const chunk of chunkRows(missing as unknown as Row[])) await insertRows(attachNames.attachments, chunk);
       if (missing.length) {
-        try { await queryText(`SYSTEM RELOAD DICTIONARY ${attachNames.dict}`, 5000); }
-        catch { throw new Error("dictionary refresh failed"); }
+        await queryText(`SYSTEM RELOAD DICTIONARY ${attachNames.dict}`, 5000);
       }
+      // A previous reload may have failed after the attachment INSERT succeeded.
+      // Checking the table alone does not establish that the view can resolve it.
+      const readable = await lookupValidAttachments(attachNames.attachments, attachments, attachNames.dict);
+      if (readable.size !== attachments.size) throw new Error("unresolved attachment");
     } catch (e) {
       console.error("clickhouse attachment write failed, storing bodies inline");
       attachmentsOk = false;
@@ -360,9 +382,12 @@ let activeFlush: Promise<boolean> | null = null;
 function flush(): Promise<boolean> {
   if (activeFlush) return activeFlush;
   activeFlush = (async () => {
-    if (!queue.length) return true;
+    spool.recover();
+    if (!queue.length) return !spool.failed;
+    if (spool.failed) queue.sort((a, b) => Number(!!b.raw) - Number(!!a.raw));
     let size = 0, count = 0;
     for (const entry of queue) {
+      if (spool.failed && count && !entry.raw) break;
       if (count >= 128 || (count && size + entry.bytes > 8 * 1024 * 1024)) break;
       size += entry.bytes;
       count++;
@@ -377,24 +402,56 @@ function flush(): Promise<boolean> {
     }
     if (result.ok) return true;
     for (const entry of result.failed) entry.needsCheck = true;
-    queue.unshift(...result.failed.filter(entry => spool.entries.includes(entry)));
+    queue.unshift(...result.failed.filter(entry => !entry.committed && spool.entries.includes(entry)));
     return false;
   })().finally(() => { activeFlush = null; });
   return activeFlush;
 }
 setInterval(() => { void flush(); }, FLUSH_INTERVAL_MS).unref();
 
+type Capture = { budget: number; release: () => void; force: () => void };
+const captures = new Map<string, Capture>();
+const serializedBytes = (row: Row) => Buffer.byteLength(JSON.stringify(row));
+
+// The body ceiling is chosen before forwarding and never reduced to free
+// queue capacity. Only exceptional diagnostic metadata can exceed its reserve.
+function capturedRow(row: Row, budget: number): Row {
+  const response = String(row.res_body);
+  if (Buffer.byteLength(response) > RESPONSE_CAP) {
+    row.res_body = Buffer.from(response).subarray(0, RESPONSE_CAP).toString("utf8");
+    row.truncated = 1;
+  }
+  if (serializedBytes(row) > budget) {
+    Object.assign(row, { res_headers: "{}", upstream: "", error: "capture metadata limit", truncated: 1 });
+  }
+  return row;
+}
+
 function enqueueRow(row: Row): void {
-  const entry = spool.write(row);
+  const id = String(row.id);
+  const capture = captures.get(id);
+  if (!capture) return; // already finalized by a forced shutdown
+  const entry = spool.write(capturedRow(row, capture.budget));
+  captures.delete(id);
+  capture.release();
   queue.push(entry);
+  if (spool.failed) {
+    console.error("spool unavailable; pausing admission and attempting direct delivery");
+    void flush();
+  }
 }
 
 const cap = (b: Buffer): [string, number] => b.length > BODY_CAP ? [b.subarray(0, BODY_CAP).toString("utf8"), 1] : [b.toString("utf8"), 0];
 const jsonOrUndefined = (b: Buffer): any => { try { return JSON.parse(b.toString("utf8")); } catch { return undefined; } };
 
-async function readBody(req: http.IncomingMessage): Promise<Buffer> {
+async function readBody(req: http.IncomingMessage, limit: number): Promise<Buffer | null> {
   const chunks: Buffer[] = [];
-  for await (const c of req) chunks.push(c as Buffer);
+  let bytes = 0;
+  for await (const c of req.iterator({ destroyOnReturn: false })) {
+    bytes += c.length;
+    if (bytes > limit) { req.resume(); return null; }
+    chunks.push(c as Buffer);
+  }
   return Buffer.concat(chunks);
 }
 
@@ -466,7 +523,7 @@ function apiError(res: http.ServerResponse, status: number, message: string): st
 async function proxy(req: http.IncomingMessage, res: http.ServerResponse, base: Row, reqBody: Buffer, log: boolean, fwd?: Forward) {
   const start = Date.now();
   let ttft = 0, finished = false;
-  let responseStatus = 0, responsesStream = false;
+  let responseStatus = 0, responsesStream = false, responseHeaders = "{}";
   const out: Buffer[] = [];
   let outSize = 0;
   const finish = (status: number, resHeaders: string, error = "") => {
@@ -474,7 +531,7 @@ async function proxy(req: http.IncomingMessage, res: http.ServerResponse, base: 
     finished = true;
     if (!log) return;
     const [res_body, t2] = cap(Buffer.concat(out));
-    enqueueRow({ ...base, status, duration_ms: Date.now() - start, ttft_ms: ttft, error, res_headers: resHeaders, res_body, truncated: (base.truncated as number) | t2 | (outSize > BODY_CAP ? 1 : 0) });
+    enqueueRow({ ...base, status, duration_ms: Date.now() - start, ttft_ms: ttft, error, res_headers: resHeaders, res_body, truncated: (base.truncated as number) | t2 | (outSize > RESPONSE_CAP ? 1 : 0) });
   };
   const headers: http.OutgoingHttpHeaders = fwd ? { ...fwd.headers } : { ...req.headers };
   delete headers.host;
@@ -483,6 +540,7 @@ async function proxy(req: http.IncomingMessage, res: http.ServerResponse, base: 
   delete headers["transfer-encoding"];
   const up = http.request({ host: upstream.hostname, port: upstream.port, method: req.method, path: fwd?.path ?? req.url, headers }, ures => {
     responseStatus = ures.statusCode ?? 502;
+    responseHeaders = redactHeaders(ures.headers);
     responsesStream = (req.url ?? "").split("?")[0] === "/v1/responses" && String(ures.headers["content-type"] ?? "").toLowerCase().includes("text/event-stream");
     const h = { ...ures.headers };
     delete h.connection; delete h["keep-alive"];
@@ -503,7 +561,7 @@ async function proxy(req: http.IncomingMessage, res: http.ServerResponse, base: 
     res.writeHead(ures.statusCode ?? 502, h);
     ures.on("data", (c: Buffer) => {
       if (!ttft) ttft = Date.now() - start;
-      if (outSize < BODY_CAP) out.push(c);
+      if (outSize < RESPONSE_CAP) out.push(c.subarray(0, RESPONSE_CAP - outSize));
       outSize += c.length;
     });
     ures.on("end", () => finish(ures.statusCode ?? 502, redactHeaders(ures.headers)));
@@ -521,6 +579,14 @@ async function proxy(req: http.IncomingMessage, res: http.ServerResponse, base: 
     up.destroy();
     finish(complete ? responseStatus : 499, "{}", complete ? "" : "client closed");
   });
+  if (log) captures.get(String(base.id))!.force = () => {
+    const complete = responsesStream && responseStatus >= 200 && responseStatus < 300 &&
+      hasCompletedResponse(Buffer.concat(out).subarray(0, BODY_CAP));
+    if (!complete) base.truncated = 1;
+    finish(responseStatus || 499, responseHeaders, complete ? "" : "shutdown during response");
+    up.destroy();
+    res.destroy();
+  };
   up.end(reqBody);
 }
 
@@ -541,18 +607,17 @@ function spoolHasRoom(estimate: number): boolean {
   return spool.bytes + reservedBytes + estimate <= spool.maxBytes && spool.count + reservedEntries + 1 <= spool.maxEntries;
 }
 async function acquireSpoolLease(estimate: number): Promise<(() => void) | null> {
-  const want = Math.min(Math.max(1, estimate), spool.maxBytes);
   const deadline = Date.now() + BACKPRESSURE_TIMEOUT_MS;
   for (;;) {
-    if (shuttingDown) return null;
-    if (spoolHasRoom(want)) {
-      reservedBytes += want;
+    if (shuttingDown || spool.failed) return null;
+    if (spoolHasRoom(estimate)) {
+      reservedBytes += estimate;
       reservedEntries++;
       let released = false;
       return () => {
         if (released) return;
         released = true;
-        reservedBytes = Math.max(0, reservedBytes - want);
+        reservedBytes = Math.max(0, reservedBytes - estimate);
         reservedEntries = Math.max(0, reservedEntries - 1);
       };
     }
@@ -564,7 +629,10 @@ async function acquireSpoolLease(estimate: number): Promise<(() => void) | null>
 
 const server = http.createServer(async (req, res) => {
   const path = (req.url ?? "/").split("?")[0];
-  if (path === "/healthz") return void res.end("ok");
+  if (path === "/healthz") {
+    if (spool.failed || spool.maxBytes <= RESPONSE_RESERVE) return void res.writeHead(503).end("storage unavailable");
+    return void res.end("ok");
+  }
   if (shuttingDown) return void apiError(res, 503, "server is shutting down");
   try {
     if (await handleAdmin(req, res, path, adminCtx)) return;
@@ -576,18 +644,28 @@ const server = http.createServer(async (req, res) => {
   const post = req.method === "POST";
 
   let releaseLease: (() => void) | null = null;
+  let budget = 0;
   if (post) {
-    const length = Number(req.headers["content-length"] ?? 0);
-    releaseLease = await acquireSpoolLease(Math.min(length, BODY_CAP) + 16 * 1024);
-    if (!releaseLease) return void apiError(res, 503, "logging queue is full; retry later");
-    const release = releaseLease;
-    if (path !== "/v1/decisions") {
-      res.once("finish", release);
-      res.once("close", release);
+    // At most six JSON bytes per captured byte (control escapes). A chunked
+    // request has no trusted length and must reserve the full request allowance.
+    const length = Number(req.headers["content-length"] ?? BODY_CAP);
+    const requestLimit = Math.min(length, BODY_CAP);
+    budget = Math.min(spool.maxBytes, 6 * requestLimit + RESPONSE_RESERVE + 128 * 1024);
+    if (budget <= RESPONSE_RESERVE || (length > budget && req.headers["content-length"])) {
+      return void apiError(res, 503, "logging capacity too small");
     }
+    releaseLease = await acquireSpoolLease(budget);
+    if (!releaseLease) return void apiError(res, 503, "logging queue unavailable; retry later");
   }
   let reqBody: Buffer;
-  try { reqBody = await readBody(req); } catch { releaseLease?.(); return void res.destroy(); }
+  try {
+    const body = await readBody(req, post && durable ? budget : Infinity);
+    if (!body) {
+      releaseLease?.();
+      return void apiError(res, 503, "logging capacity too small");
+    }
+    reqBody = body;
+  } catch { releaseLease?.(); return void res.destroy(); }
   if (res.destroyed) { releaseLease?.(); return; }
   const parsed = post ? jsonOrUndefined(reqBody) : undefined;
   const [req_body, truncated] = cap(reqBody);
@@ -598,20 +676,37 @@ const server = http.createServer(async (req, res) => {
     session_id: sessionId(req.headers, parsed), model: String(parsed?.model ?? ""), stream: parsed?.stream === true ? 1 : 0,
     upstream: "", error: "", truncated, req_headers: redactHeaders(req.headers), req_body, res_headers: "{}", res_body: "",
   };
-  if (post && path === "/v1/decisions") return decisions(req, res, base, reqBody).finally(releaseLease!);
+  const admit = () => {
+    if (!post) return true;
+    if (spool.failed || serializedBytes(base) + RESPONSE_RESERVE > budget) {
+      releaseLease!();
+      apiError(res, 503, "logging capacity too small");
+      return false;
+    }
+    captures.set(String(base.id), {
+      budget, release: releaseLease!,
+      force: () => enqueueRow({ ...base, status: 499, truncated: 1, error: "shutdown during request" }),
+    });
+    return true;
+  };
+  if (post && path === "/v1/decisions") {
+    if (admit()) return decisions(req, res, base, reqBody);
+    return;
+  }
   const query = new URLSearchParams((req.url ?? "").split("?")[1] ?? "");
   const key = resolveKey(givenKey(req.headers, query), clientKeys);
   // Unknown or missing key: forward untouched, CLIProxyAPI answers as before (401, management panel).
-  if (!key) return proxy(req, res, base, reqBody, post);
+  if (!key) { if (admit()) return proxy(req, res, base, reqBody, post); return; }
   const p = plan({ method: req.method ?? "", path, body: parsed, scope: key.scope, settings, prefixes: cfg.providers });
   base.model = p.model;
   base.req_headers = JSON.stringify({ ...JSON.parse(base.req_headers as string), "x-pag-key": key.name });
+  if (p.ok) base.upstream = p.provider;
+  if (!admit()) return;
   if (!p.ok) {
     const text = apiError(res, p.status, p.error);
     if (post) enqueueRow({ ...base, status: p.status, error: p.error, res_body: text });
     return;
   }
-  base.upstream = p.provider;
   const fwd = forwardFor(req, p.path, query);
   return proxy(req, res, base, p.body ? Buffer.from(JSON.stringify(p.body)) : reqBody, post, fwd);
 });
@@ -634,6 +729,7 @@ function closeHttpServer(): Promise<void> {
 
 async function shutdown(signal: string): Promise<void> {
   if (shuttingDown) {
+    for (const capture of captures.values()) capture.force();
     console.error(`${signal}: second signal, exiting without waiting`);
     process.exit(1);
   }
@@ -644,26 +740,33 @@ async function shutdown(signal: string): Promise<void> {
     while (reservedEntries) await sleep(10);
     closed = true;
   });
-  await Promise.race([closedPromise, sleep(Math.max(0, deadline - Date.now()))]);
-  if (!closed) {
-    console.error(`${signal}: active connections did not close before shutdown timeout; spool kept for recovery`);
-    process.exit(1);
+  const drainBudget = Math.min(1000, Math.ceil(SHUTDOWN_TIMEOUT_MS / 4));
+  await Promise.race([closedPromise, sleep(Math.max(0, deadline - Date.now() - drainBudget))]);
+  const forced = !closed;
+  if (forced) {
+    for (const capture of captures.values()) capture.force();
+    server.closeAllConnections();
+    console.error(`${signal}: forced connection closure after saving active captures`);
   }
-  while ((queue.length > 0 || activeFlush) && Date.now() < deadline) {
+  while ((spool.count > 0 || activeFlush) && Date.now() < deadline) {
     const waitMs = Math.min(100, Math.max(1, deadline - Date.now()));
     const ok = await Promise.race([flush().catch(() => false), sleep(waitMs)]);
     if (ok === false) await sleep(waitMs);
   }
-  if (spool.count === 0 && queue.length === 0 && !activeFlush) {
+  if (!forced && closed && spool.count === 0 && queue.length === 0 && !activeFlush) {
     console.log(`${signal}: shutdown complete`);
     process.exit(0);
   }
-  console.error(`${signal}: ${queue.length} spool entries remain; exiting nonzero; spool kept for recovery`);
+  console.error(`${signal}: incomplete shutdown; pending=${spool.count} volatile=${spool.entries.filter(e => e.raw && !e.committed).length}`);
   process.exit(1);
 }
 for (const sig of ["SIGTERM", "SIGINT"]) process.on(sig, () => { void shutdown(sig); });
 
 await assertSchemaAtStartup();
+if (durable) {
+  const target = attachNames?.requests ?? inlineNames.source;
+  await queryText(`SELECT DISTINCT toString(id) AS id FROM ${target} LIMIT 0 FORMAT TabSeparated`, 5000);
+}
 server.listen(cfg.listen.port, cfg.listen.host, () => {
   const a = server.address();
   console.log(`pag-front on ${cfg.listen.host}:${typeof a === "object" && a ? a.port : cfg.listen.port} -> ${cfg.upstream}`);
