@@ -75,5 +75,32 @@
         "keyFile": "/home/coder/pag/cpa/secrets/openrouter.key"
       }
     ]
+  },
+  "attachments": {
+    "deduplicate": false,
+    "minBytes": 4096,
+    "maxAttachments": 512,
+    "maxMarkers": 2048,
+    "sourceTable": "pag.requests",
+    "requestsTable": "pag.requests_data",
+    "attachmentsTable": "pag.request_attachments",
+    "stateTable": "pag.request_dedup_state",
+    "viewTable": "pag.requests_dedup_view",
+    "dictionaryName": "pag.request_attachment_lookup",
+    "dictionarySourceCollection": "pag_attachments",
+    "dictionaryLifetimeSec": 300,
+    "dictionaryCacheCells": 4096,
+    "controlTable": "pag.request_storage_control",
+    "lockTable": "pag.request_migration_lock"
+  },
+  "spool": {
+    "enabled": false,
+    "maxBytes": 1073741824,
+    "responseCaptureBytes": 33554432,
+    "maxEntries": 10000,
+    "insertTimeoutMs": 30000,
+    "shutdownTimeoutMs": 30000,
+    "backpressureTimeoutMs": 10000,
+    "flushIntervalMs": 2000
   }
 }

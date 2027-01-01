@@ -1,4 +1,4 @@
-node_modules/
+node_modules
 .env
 .pag/
 coverage/
@@ -8,3 +8,6 @@ coverage/
 /clickhouse/
 /front/
 /bin/
+
+# Pending captures may contain complete request and response bodies.
+spool/

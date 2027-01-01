@@ -9,6 +9,7 @@
   "scripts": {
     "start": "node src/front.ts",
     "test": "node --test tests/*.test.ts",
+    "test:integration": "node --test tests/storage.integration.test.ts",
     "typecheck": "tsc --noEmit",
     "check": "npm run typecheck && npm test"
   },

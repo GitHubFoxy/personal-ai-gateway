@@ -13,6 +13,7 @@ agents ──► pag-front :8317 ──► CLIProxyAPI 127.0.0.1:8318 ──► 
 - **Decisions** (`src/decisions.ts`) accepts System One (`state` + `questions{}`) and OpenAI-native (`input` + `questions[]`) requests and rotates between configured providers with fallback. See [docs/decisions.md](docs/decisions.md).
 - **Provider switch** (`src/routing.ts`, `src/settings.ts`, `src/admin.ts`): Claude and Gemini each go to 4router or Vercel AI Gateway, chosen by hand at `https://omarchy.tail089ef.ts.net:9446/pag/`. See [docs/provider-switch.md](docs/provider-switch.md).
 - **Querying**: the `pag-query` skill (`~/dotfiles/skills/pag-query`) runs read-only SQL via `ssh omarchy ~/pag/bin/pagq`.
+- **Optional attachment deduplication**: `src/attachments.ts`, `src/storage.ts`, and `src/migrate.ts` can store repeated large base64 payloads once per session behind a byte-exact `pag.requests` view. It is off by default; see [docs/session-attachments.md](docs/session-attachments.md).
 
 ## Files
 
@@ -23,6 +24,7 @@ The request log is available at `/pag/logs` through the same Tailscale Serve add
 | `schema.sql` | ClickHouse table |
 | `config.example.json` | front config (copy to `~/pag/front/config.json` on omarchy) |
 | `src/front.ts`, `src/capture.ts`, `src/decisions.ts` | the service |
+| `src/attachments.ts`, `src/storage.ts`, `src/spool.ts`, `src/migration.ts`, `src/migrate.ts` | optional attachment dedup and migration CLI |
 | `deploy/` | systemd units, `pagq` (read-only SQL wrapper), CLIProxyAPI config with placeholders |
 
 ## Deploy (omarchy)
@@ -42,4 +44,4 @@ Each client has its own key in `~/pag/cpa/secrets/` (`pag-claude.key`, `pag-code
 - Gemini CLI: `GOOGLE_GEMINI_BASE_URL=https://omarchy.tail089ef.ts.net:9446`, `GEMINI_API_KEY=<pag-gemini.key>`, auth type `gemini-api-key`.
 - Codex: a model provider with `base_url = "https://omarchy.tail089ef.ts.net:9446/v1"`, `wire_api = "responses"`, key from `pag-codex.key`.
 
-Known limits: rows are queued in memory and flushed every 2 s, so a crash can lose the last few seconds; stored bodies are capped at 32 MB each.
+Rows default to an in-memory queue flushed every 2 s. A crash can lose pending captures and an ambiguous retry can duplicate them. Stored bodies are capped at 32 MiB each. See [durable replay and admission limits](docs/session-attachments.md#durability-and-writer-safety) before enabling the disk spool.
